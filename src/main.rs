@@ -92,8 +92,50 @@ struct Cli {
     force: bool,
 }
 
+fn init_ansi_support() -> bool {
+    use std::io::IsTerminal;
+
+    if std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty()) {
+        return false;
+    }
+    if !std::io::stdout().is_terminal() {
+        return false;
+    }
+
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::Console::{
+            GetConsoleMode, GetStdHandle, SetConsoleMode, CONSOLE_MODE,
+            ENABLE_VIRTUAL_TERMINAL_PROCESSING, STD_OUTPUT_HANDLE,
+        };
+        unsafe {
+            let Ok(handle) = GetStdHandle(STD_OUTPUT_HANDLE) else {
+                return false;
+            };
+            if handle.is_invalid() || handle.0.is_null() {
+                return false;
+            }
+            let mut mode = CONSOLE_MODE(0);
+            if GetConsoleMode(handle, &mut mode).is_err() {
+                return false;
+            }
+            if (mode.0 & ENABLE_VIRTUAL_TERMINAL_PROCESSING.0) != 0 {
+                return true;
+            }
+            SetConsoleMode(handle, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING).is_ok()
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
 fn main() -> Result<()> {
+    let ansi_enabled = init_ansi_support();
     tracing_subscriber::fmt()
+        .with_ansi(ansi_enabled)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| "hairpin_proxy=info".into()),
