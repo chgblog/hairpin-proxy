@@ -8,6 +8,7 @@ use crate::packet::{
     parse_ipv4_tcp, rewrite_forward_hairpin, rewrite_reverse_hairpin, ParseResult, TcpPacketMeta,
 };
 use crate::process::{Proto, RuleMatcher, WindowsProcessTableProvider};
+use crate::process_cache::ProcessCache;
 use anyhow::{anyhow, Result};
 use ndisapi::{
     DirectionFlags, FilterFlags, IntermediateBuffer, IntermediateBufferArrayMut, Ndisapi,
@@ -209,6 +210,7 @@ pub fn run_packet_loop(
     cfg: DriverConfig,
     nat: Arc<NatTable>,
     matcher: Arc<RuleMatcher>,
+    process_cache: Arc<ProcessCache>,
     running: Arc<AtomicBool>,
 ) -> Result<()> {
     let driver = Ndisapi::new("NDISRD")
@@ -274,6 +276,7 @@ pub fn run_packet_loop(
         lookup_cfg,
         Arc::clone(&nat),
         matcher,
+        Arc::clone(&process_cache),
         WindowsProcessTableProvider::default(),
         move || unsafe {
             let _ = SetEvent(HANDLE(event_raw as *mut core::ffi::c_void));
@@ -412,20 +415,25 @@ pub fn run_packet_loop(
     lookup.shutdown();
     drain_all_pending_to_adapter(&driver, &mut pool, &mut expired_slots);
 
+    let pstats = process_cache.stats();
     let avg_coalesce = if stats.coalesced_batches > 0 {
         stats.submitted as f64 / stats.coalesced_batches as f64
     } else {
         0.0
     };
     info!(
-        "packet loop stopped (L2 lookup stats: submitted={}, batches={}, avg_batch={avg_coalesce:.2}, tcp_snapshots={}, udp_snapshots={}, retries={}, pid_cache_hits={}, fail_open_drops={})",
+        "packet loop stopped (L2: submitted={}, batches={}, avg_batch={avg_coalesce:.2}, tcp_snapshots={}, udp_snapshots={}, retries={}, pid_batch_hits={}, etw_cache_hits={}, fail_open_drops={}; L3: entries={}, etw_starts={}, etw_stops={})",
         stats.submitted,
         stats.coalesced_batches,
         stats.tcp_snapshots,
         stats.udp_snapshots,
         stats.retries,
         stats.pid_cache_hits,
-        stats.fail_open_drops
+        stats.etw_cache_hits,
+        stats.fail_open_drops,
+        pstats.entries,
+        pstats.etw_starts,
+        pstats.etw_stops
     );
     Ok(())
 }

@@ -4,6 +4,7 @@ mod lookup;
 mod nat;
 mod packet;
 mod process;
+mod process_cache;
 mod proxy;
 
 #[cfg(windows)]
@@ -12,12 +13,13 @@ mod driver;
 use anyhow::Result;
 use clap::Parser;
 use nat::NatTable;
-use process::RuleMatcher;
+use process::{RuleMatcher, RuleSetConfig};
+use process_cache::ProcessCache;
 use std::net::SocketAddrV4;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tracing::info;
+use tracing::{info, warn};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -45,13 +47,37 @@ struct Cli {
     #[arg(short, long)]
     upstream: Option<SocketAddrV4>,
 
-    /// Target process path or executable substring to proxy (repeatable, e.g. --match-exe curl.exe)
+    /// Target process exact path, executable name, glob, or trailing-\ directory to proxy (repeatable)
     #[arg(long = "match-exe")]
     match_exe: Vec<String>,
 
-    /// Process path or executable substring to always bypass (highest priority, repeatable)
+    /// Target directory prefix to proxy recursively (repeatable, e.g. --match-dir "D:\WorkTools")
+    #[arg(long = "match-dir")]
+    match_dir: Vec<String>,
+
+    /// Process-tree rule: proxy matching process and all descendant processes (repeatable)
+    #[arg(long = "match-tree")]
+    match_tree: Vec<String>,
+
+    /// Process exact path, executable name, or glob to always bypass (highest priority, repeatable)
     #[arg(long = "exclude-exe")]
     exclude_exe: Vec<String>,
+
+    /// Directory prefix to always bypass recursively (highest priority, repeatable)
+    #[arg(long = "exclude-dir")]
+    exclude_dir: Vec<String>,
+
+    /// Process-tree rule to always bypass the matching process and all descendants (repeatable)
+    #[arg(long = "exclude-tree")]
+    exclude_tree: Vec<String>,
+
+    /// Inherit all --match-exe / --match-dir rules to child processes automatically
+    #[arg(long)]
+    inherit_children: bool,
+
+    /// Disable real-time ETW process cache (use ToolHelp snapshot + on-demand fallback only)
+    #[arg(long)]
+    no_etw: bool,
 
     /// Force attaching even if the adapter already has an active WinpkFilter mode
     #[arg(long)]
@@ -75,7 +101,33 @@ fn main() -> Result<()> {
         }
 
         let nat = Arc::new(NatTable::new());
-        let matcher = Arc::new(RuleMatcher::new(cli.match_exe, cli.exclude_exe));
+        let matcher = Arc::new(RuleMatcher::from_config(RuleSetConfig {
+            include_exe: cli.match_exe,
+            include_dir: cli.match_dir,
+            include_tree: cli.match_tree,
+            exclude_exe: cli.exclude_exe,
+            exclude_dir: cli.exclude_dir,
+            exclude_tree: cli.exclude_tree,
+            inherit_children: cli.inherit_children,
+        }));
+        let process_cache = Arc::new(ProcessCache::new());
+        match process_cache::hydrate_from_snapshot(&process_cache) {
+            Ok(n) => info!("L3 process cache hydrated with {n} running processes"),
+            Err(err) => warn!("failed to hydrate initial process snapshot: {err:#}"),
+        }
+        let etw_monitor = if cli.no_etw {
+            info!("L3 ETW real-time process cache disabled via --no-etw");
+            None
+        } else {
+            match process_cache::EtwProcessMonitor::start(Arc::clone(&process_cache)) {
+                Ok(mon) => Some(mon),
+                Err(err) => {
+                    warn!("ETW process monitor unavailable ({err:#}); falling back to on-demand queries");
+                    None
+                }
+            }
+        };
+
         let running = Arc::new(AtomicBool::new(true));
 
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -91,18 +143,22 @@ fn main() -> Result<()> {
         ))?;
 
         let nat_gc = Arc::clone(&nat);
+        let cache_gc = Arc::clone(&process_cache);
         let running_gc = Arc::clone(&running);
         rt.spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(10));
             while running_gc.load(Ordering::Relaxed) {
                 ticker.tick().await;
-                let removed = nat_gc.gc(
+                let removed_nat = nat_gc.gc(
                     Duration::from_secs(30),
                     Duration::from_secs(3600),
                     Duration::from_secs(15),
                 );
-                if removed > 0 {
-                    info!("NAT GC removed {removed} stale entries");
+                let removed_proc = cache_gc.gc_exited(Duration::from_secs(60));
+                if removed_nat > 0 || removed_proc > 0 {
+                    info!(
+                        "GC removed {removed_nat} stale NAT entries and {removed_proc} exited process records"
+                    );
                 }
             }
         });
@@ -114,7 +170,8 @@ fn main() -> Result<()> {
             upstream_socks5: cli.upstream,
             force: cli.force,
         };
-        let loop_res = driver::run_packet_loop(drv_cfg, nat, matcher, running);
+        let loop_res = driver::run_packet_loop(drv_cfg, nat, matcher, process_cache, running);
+        drop(etw_monitor);
         rt.shutdown_timeout(Duration::from_secs(1));
         loop_res
     }

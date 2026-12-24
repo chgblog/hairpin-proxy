@@ -2,6 +2,7 @@ use crate::nat::{NatKey, NatTable};
 use crate::process::{
     ProcessTableProvider, Proto, RuleMatcher, TcpTableSnapshot, UdpTableSnapshot,
 };
+use crate::process_cache::{ProcessCache, MAX_TREE_DEPTH};
 use anyhow::{Context, Result};
 use std::collections::{HashMap, VecDeque};
 use std::net::{Ipv4Addr, SocketAddrV4};
@@ -70,6 +71,7 @@ pub struct LookupStatsSnapshot {
     pub retries: u64,
     pub fail_open_drops: u64,
     pub pid_cache_hits: u64,
+    pub etw_cache_hits: u64,
 }
 
 #[derive(Default)]
@@ -81,6 +83,7 @@ struct LookupStats {
     retries: AtomicU64,
     fail_open_drops: AtomicU64,
     pid_cache_hits: AtomicU64,
+    etw_cache_hits: AtomicU64,
 }
 
 impl LookupStats {
@@ -93,6 +96,7 @@ impl LookupStats {
             retries: self.retries.load(Ordering::Relaxed),
             fail_open_drops: self.fail_open_drops.load(Ordering::Relaxed),
             pid_cache_hits: self.pid_cache_hits.load(Ordering::Relaxed),
+            etw_cache_hits: self.etw_cache_hits.load(Ordering::Relaxed),
         }
     }
 }
@@ -110,8 +114,9 @@ struct LookupShared {
 ///
 /// Runs on a dedicated blocking OS thread (never starving Tokio workers) and drains
 /// all queued requests into a single `GetExtendedTcpTable` / `GetExtendedUdpTable`
-/// snapshot per burst, writing results to the L1 `NatTable` before signaling the
-/// packet driver loop to batch-reinject deferred first packets.
+/// snapshot per burst, resolves PID metadata via the L3 ETW `ProcessCache` (falling
+/// back to on-demand queries on cache miss), writes decisions to the L1 `NatTable`,
+/// and signals the packet driver loop to batch-reinject deferred first packets.
 pub struct CoalescedLookupEngine {
     shared: Arc<LookupShared>,
     max_queue_len: usize,
@@ -123,6 +128,7 @@ impl CoalescedLookupEngine {
         cfg: LookupConfig,
         nat: Arc<NatTable>,
         matcher: Arc<RuleMatcher>,
+        process_cache: Arc<ProcessCache>,
         provider: P,
         wake_driver: W,
     ) -> Result<Self>
@@ -143,7 +149,15 @@ impl CoalescedLookupEngine {
         let worker = thread::Builder::new()
             .name("l2-coalesced-lookup".to_owned())
             .spawn(move || {
-                worker_loop(shared_worker, nat, matcher, cfg, provider, wake_driver);
+                worker_loop(
+                    shared_worker,
+                    nat,
+                    matcher,
+                    process_cache,
+                    cfg,
+                    provider,
+                    wake_driver,
+                );
             })
             .context("failed to spawn L2 coalesced lookup worker thread")?;
 
@@ -214,10 +228,44 @@ impl Drop for CoalescedLookupEngine {
     }
 }
 
+fn evaluate_pid_with_cache<P: ProcessTableProvider>(
+    pid: u32,
+    matcher: &RuleMatcher,
+    process_cache: &ProcessCache,
+    provider: &P,
+    stats: &LookupStats,
+) -> bool {
+    if !matcher.has_any_rules() {
+        return matcher.should_proxy_lineage(pid, &[]);
+    }
+
+    let info = if let Some(cached) = process_cache.get_active(pid) {
+        stats.etw_cache_hits.fetch_add(1, Ordering::Relaxed);
+        Some(cached)
+    } else if let Some(queried) = provider.query_process_info(pid) {
+        process_cache.upsert(queried.clone());
+        Some(queried)
+    } else {
+        None
+    };
+
+    let Some(info) = info else {
+        return false;
+    };
+
+    if matcher.needs_process_tree() {
+        let lineage = process_cache.collect_lineage_from(info, MAX_TREE_DEPTH);
+        matcher.should_proxy_lineage(pid, &lineage)
+    } else {
+        matcher.should_proxy_lineage(pid, &[info])
+    }
+}
+
 fn worker_loop<P, W>(
     shared: Arc<LookupShared>,
     nat: Arc<NatTable>,
     matcher: Arc<RuleMatcher>,
+    process_cache: Arc<ProcessCache>,
     cfg: LookupConfig,
     mut provider: P,
     wake_driver: W,
@@ -328,7 +376,13 @@ fn worker_loop<P, W>(
                 shared.stats.pid_cache_hits.fetch_add(1, Ordering::Relaxed);
                 cached
             } else {
-                let decision = matcher.should_proxy_pid(pid, |p| provider.query_image_path(p));
+                let decision = evaluate_pid_with_cache(
+                    pid,
+                    &matcher,
+                    &process_cache,
+                    &provider,
+                    &shared.stats,
+                );
                 pid_cache.insert(pid, decision);
                 decision
             };
@@ -387,6 +441,8 @@ fn worker_loop<P, W>(
 mod tests {
     use super::*;
     use crate::nat::L1Decision;
+    use crate::process::RuleSetConfig;
+    use crate::process_cache::ProcessInfo;
     use std::sync::atomic::AtomicUsize;
 
     struct MockProvider {
@@ -495,13 +551,20 @@ mod tests {
             vec!["curl.exe".into()],
             vec![],
         ));
+        let process_cache = Arc::new(ProcessCache::new());
         let cfg = LookupConfig::new(18080, 4);
         let wake_cloned = Arc::clone(&wake_count);
-        let mut engine =
-            CoalescedLookupEngine::spawn(cfg, Arc::clone(&nat), matcher, provider, move || {
+        let mut engine = CoalescedLookupEngine::spawn(
+            cfg,
+            Arc::clone(&nat),
+            matcher,
+            process_cache,
+            provider,
+            move || {
                 wake_cloned.fetch_add(1, Ordering::SeqCst);
-            })
-            .unwrap();
+            },
+        )
+        .unwrap();
 
         // First request triggers the worker and pauses at gate; remaining 499 coalesce in PendingQueue.
         let now = Instant::now();
@@ -532,8 +595,8 @@ mod tests {
         let snaps = tcp_calls.load(Ordering::SeqCst);
         assert!(snaps <= 2, "expected <= 2 TCP snapshots for 500 SYNs, got {snaps}");
         assert_eq!(udp_calls.load(Ordering::SeqCst), 0);
-        // PID batch caching avoids 500 OpenProcess/QueryFullProcessImageNameW calls
-        assert!(path_calls.load(Ordering::SeqCst) <= 4);
+        // L3 ProcessCache + PID batch caching avoids 500 OpenProcess/QueryFullProcessImageNameW calls
+        assert!(path_calls.load(Ordering::SeqCst) <= 2);
         assert!(wake_count.load(Ordering::SeqCst) >= 1);
 
         let mut proxied = 0;
@@ -569,6 +632,80 @@ mod tests {
     }
 
     #[test]
+    fn warm_etw_cache_resolves_process_tree_without_os_path_queries() {
+        let local_ip = Ipv4Addr::new(192, 168, 1, 10);
+        let remote_ip = Ipv4Addr::new(93, 184, 216, 34);
+        let path_calls = Arc::new(AtomicUsize::new(0));
+
+        let process_cache = Arc::new(ProcessCache::new());
+        process_cache.record_etw_start(ProcessInfo::new(
+            1000,
+            4,
+            100,
+            r"D:\WorkTools\launcher.exe".to_owned(),
+        ));
+        process_cache.record_etw_start(ProcessInfo::new(
+            1001,
+            1000,
+            200,
+            r"C:\Tools\python.exe".to_owned(),
+        ));
+
+        let provider = MockProvider {
+            tcp_calls: Arc::new(AtomicUsize::new(0)),
+            udp_calls: Arc::new(AtomicUsize::new(0)),
+            path_calls: Arc::clone(&path_calls),
+            gate: None,
+            tcp_rows_by_call: vec![vec![(local_ip, 45000, remote_ip, 443, 1001)]],
+            udp_rows: vec![],
+            paths: HashMap::new(),
+        };
+
+        let nat = Arc::new(NatTable::new());
+        let matcher = Arc::new(RuleMatcher::from_config_with_self_pid(
+            9999,
+            RuleSetConfig {
+                include_tree: vec![r"D:\WorkTools\".into()],
+                ..Default::default()
+            },
+        ));
+        let mut engine = CoalescedLookupEngine::spawn(
+            LookupConfig::new(18080, 4),
+            nat,
+            matcher,
+            process_cache,
+            provider,
+            || {},
+        )
+        .unwrap();
+
+        assert!(engine.enqueue(LookupRequest {
+            slot_id: 0,
+            generation: 1,
+            proto: Proto::Tcp,
+            local_ip,
+            local_port: 45000,
+            remote_ip,
+            remote_port: 443,
+            enqueued_at: Instant::now(),
+            retries: 0,
+        }));
+
+        let outcomes = wait_for_outcomes(&engine, 1);
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(
+            outcomes[0].decision,
+            ResolveDecision::Proxy {
+                proxy_port: 18080 + (45000 % 4)
+            }
+        );
+        // Zero OS image path queries because L3 ETW cache was warm!
+        assert_eq!(path_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(engine.stats().etw_cache_hits, 1);
+        engine.shutdown();
+    }
+
+    #[test]
     fn coalesces_mixed_tcp_and_udp_in_single_batch() {
         let local_ip = Ipv4Addr::new(192, 168, 1, 10);
         let remote_ip = Ipv4Addr::new(8, 8, 8, 8);
@@ -595,10 +732,12 @@ mod tests {
             vec!["app.exe".into()],
             vec![],
         ));
+        let process_cache = Arc::new(ProcessCache::new());
         let mut engine = CoalescedLookupEngine::spawn(
             LookupConfig::new(18080, 4),
             nat,
             matcher,
+            process_cache,
             provider,
             || {},
         )
@@ -664,10 +803,12 @@ mod tests {
             vec!["curl.exe".into()],
             vec![],
         ));
+        let process_cache = Arc::new(ProcessCache::new());
         let mut engine = CoalescedLookupEngine::spawn(
             LookupConfig::new(18080, 4),
             nat,
             matcher,
+            process_cache,
             provider,
             || {},
         )
@@ -719,10 +860,12 @@ mod tests {
             vec!["curl.exe".into()],
             vec![],
         ));
+        let process_cache = Arc::new(ProcessCache::new());
         let mut engine = CoalescedLookupEngine::spawn(
             LookupConfig::new(18080, 4),
             Arc::clone(&nat),
             matcher,
+            process_cache,
             provider,
             || {},
         )
