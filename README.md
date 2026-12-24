@@ -6,9 +6,10 @@
 
 ## 当前状态
 
-当前仓库已实现可编译、可运行的 **TCP 发夹 NAT + L1/L2/L3 三级进程归属与完整规则引擎**：
+当前仓库已实现可编译、可运行的 **TCP 发夹 NAT + 自动多物理网卡动态热切换 + L1/L2/L3 三级进程归属与完整规则引擎**：
 
-- **WinpkFilter 批量收发与出站单向拦截**：仅开启 `MSTCP_FLAG_SENT_TUNNEL`（避免无关入站流量跨内核/用户态拷贝），使用 `read_packets_unsorted` / `send_packets_to_*_unsorted` 批量处理，并通过 RAII 守卫在退出或异常时恢复网卡模式。
+- **自动多物理网卡挂载与动态热切换**：默认自动识别并挂载所有在线的物理 IPv4 以太网帧网卡（有线以太网 / Wi-Fi / USB 网卡，自动过滤 WSL、VMware、Hyper-V、TUN 与 APIPA 虚拟/未就绪接口），并订阅 `NotifyIpInterfaceChange` + `NotifyUnicastIpAddressChange`（双阈值防抖防饿死）在拔插网线、切换 Wi-Fi、DHCP 续约或休眠唤醒时自动热挂载/热卸载；同时兼容 `--adapter` 手动按序号、友好名称或 GUID 固定单卡/多卡。
+- **WinpkFilter 批量收发与出站单向拦截**：仅开启 `MSTCP_FLAG_SENT_TUNNEL`（避免无关入站流量跨内核/用户态拷贝），使用 `read_packets_unsorted` / `send_packets_to_*_unsorted` 单循环批量处理多网卡流量，并通过 RAII 守卫在退出或异常时恢复所有网卡模式。
 - **L2/L3 发夹 NAT 与全量软件校验和**：互换 MAC 与 IPv4、改写端口，按 IPv4 `Total Length` 截取并重算 IPv4 / TCP 校验和（兼容 Checksum Offload，拒绝分片包）。
 - **无锁热路径 L1 NAT 表（含 Bypass 负缓存）**：基于 `DashMap` + 原子时间戳，热路径仅持共享读锁；区分未 accept、活跃、关闭宽限期（Grace Period）与短 TTL Bypass 负缓存，避免尾部 `FIN-ACK` / `RST` 丢失、短时间端口复用错配以及未代理流重复穿透查表。
 - **L2 异步合并查表（Deferred + Coalesced Lookup）**：热路径遇到未知首包时通过线程本地 `PendingSlotPool` 零拷贝暂存（带 `generation` 防 ABA）并立即返回，绝不阻塞包循环；后台独立解析线程将并发涌入的多个请求合并为单次 `GetExtendedTcpTable(TCP_TABLE_OWNER_MODULE_ALL)` / `GetExtendedUdpTable(UDP_TABLE_OWNER_MODULE)` 快照拉取（带 `liCreateTimestamp` 时间戳与 8 字节对齐复用缓冲区），命中 L3 缓存直接 O(1) 读取预计算规则并回注，满载或超时自动 Fail-Open 放行。
@@ -41,12 +42,11 @@
 ### 2. 运行示例（需管理员权限）
 
 ```powershell
-# 1. 查看所有 TCP/IP 网卡索引
+# 1. 查看所有 TCP/IP 网卡及其类型、IPv4、Metric、[default]/[auto] 标记（可选）
 .\target\release\hairpin-proxy.exe --list-adapters
 
-# 2. 精确路径隔离 + Glob 递归匹配 + 排除本地代理客户端 PID，防止死循环
+# 2. 零配置自动挂载所有活跃物理 IPv4 网卡（支持有线/Wi-Fi 热切换）
 .\target\release\hairpin-proxy.exe `
-  --adapter 0 `
   --upstream 127.0.0.1:1080 `
   --match-exe "D:\EnvA\python.exe" `
   --match-exe "D:\WorkTools\**" `
@@ -55,11 +55,17 @@
 
 # 3. 按目录 + 进程树代理（IDE 及其所有子进程），并排除本地代理客户端防止回环
 .\target\release\hairpin-proxy.exe `
-  --adapter 0 `
   --upstream 127.0.0.1:1080 `
   --match-dir "D:\WorkTools" `
   --match-tree "C:\Dev\ide.exe" `
   --exclude-exe clash-verge.exe
+
+# 4. 如需手动固定单张或多张网卡（支持序号、友好名称关键字或 GUID）
+.\target\release\hairpin-proxy.exe `
+  --adapter "WLAN" `
+  --adapter "以太网" `
+  --upstream 127.0.0.1:1080 `
+  --match-exe curl.exe
 ```
 
 ### 3. 高并发短连接压测（2000+ conn/s）
@@ -67,8 +73,8 @@
 仓库内置 [`scripts/stress_test.py`](scripts/stress_test.py)，可用于验证每秒 2000+ 短连接下的吞吐、延迟以及 `hairpin-proxy.exe` 内存/句柄稳定性：
 
 ```powershell
-# 1. 启动 hairpin-proxy（例如拦截 python.exe，分片数 8）
-.\target\release\hairpin-proxy.exe --adapter 0 --shards 8 --match-exe python.exe
+# 1. 启动 hairpin-proxy（默认自动挂载活跃物理网卡，分片数 8）
+.\target\release\hairpin-proxy.exe --shards 8 --match-exe python.exe
 
 # 2. 在另一终端运行 30 秒高并发短连接压测（目标需走物理网卡的非回环地址）
 python scripts/stress_test.py --url http://<目标IP>:<端口>/ --concurrency 128 --duration 30 --monitor-proc hairpin-proxy.exe
@@ -77,7 +83,7 @@ python scripts/stress_test.py --url http://<目标IP>:<端口>/ --concurrency 12
 ## 演进路线
 
 - [x] TCP L2/L3 发夹 NAT 核心改包、软件校验和与单元测试
-- [x] WinpkFilter 批量收发循环、冲突检测与 RAII 恢复
+- [x] WinpkFilter 批量收发循环、多物理网卡自动挂载/热切换、冲突检测与 RAII 恢复
 - [x] Tokio 多端口分片监听 + 上游 SOCKS5 TCP CONNECT
 - [x] L2 异步合并查表（Deferred + Coalesced `GetExtendedTcpTable` / `GetExtendedUdpTable`）
 - [x] L3 ETW (`Microsoft-Windows-Kernel-Process`) 进程元数据缓存（`(PID, CreateTime)` 主键、符号链接展开、启动预计算与进程树继承）

@@ -1,5 +1,6 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 
+mod adapter;
 mod lookup;
 mod nat;
 mod packet;
@@ -27,13 +28,14 @@ use tracing::{info, warn};
     about = "WinpkFilter + Rust Hairpin NAT transparent proxy"
 )]
 struct Cli {
-    /// List all TCP/IP bound network adapters and exit
+    /// List all TCP/IP bound network adapters (with hardware/IPv4/default-route tags) and exit
     #[arg(long)]
     list_adapters: bool,
 
-    /// Network adapter index to attach WinpkFilter to (see --list-adapters)
-    #[arg(short, long, default_value_t = 0)]
-    adapter: usize,
+    /// Network adapter(s) to attach (index, friendly name substring, or GUID; repeatable).
+    /// Omit (or pass "auto") to auto-attach all active physical IPv4 adapters with live hot-switch.
+    #[arg(short, long = "adapter")]
+    adapters: Vec<String>,
 
     /// Starting local transparent listener port (bound on 0.0.0.0)
     #[arg(long, default_value_t = 18080)]
@@ -218,7 +220,7 @@ fn main() -> Result<()> {
         });
 
         let drv_cfg = driver::DriverConfig {
-            adapter_index: cli.adapter,
+            adapter_selection: adapter::AdapterSelection::from_cli(cli.adapters),
             base_port: cli.base_port,
             shards: cli.shards,
             upstream_socks5: cli.upstream,

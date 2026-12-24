@@ -1,5 +1,9 @@
 #![cfg(windows)]
 
+use crate::adapter::{
+    compute_reconcile_plan, enumerate_adapters, select_target_adapters, AdapterDescriptor,
+    AdapterSelection, NetworkChangeMonitor, TopologyDebouncer,
+};
 use crate::lookup::{
     CoalescedLookupEngine, LookupConfig, LookupOutcome, LookupRequest, ResolveDecision,
 };
@@ -13,7 +17,7 @@ use anyhow::{anyhow, Result};
 use ndisapi::{
     DirectionFlags, FilterFlags, IntermediateBuffer, IntermediateBufferArrayMut, Ndisapi,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -28,9 +32,15 @@ const PENDING_CAPACITY: usize = 2048;
 const PENDING_TIMEOUT: Duration = Duration::from_millis(200);
 const EXPIRED_SWEEP_INTERVAL: Duration = Duration::from_millis(25);
 const BYPASS_TTL: Duration = Duration::from_secs(15);
+/// Quiet debounce window coalescing bursty Windows interface / DHCP events.
+const TOPOLOGY_DEBOUNCE: Duration = Duration::from_millis(300);
+/// Upper bound ensuring continuous interface flapping can never starve topology reconciliation.
+const TOPOLOGY_MAX_DEFER: Duration = Duration::from_millis(1500);
+/// Fallback poll interval only used when Windows IP Helper change notifications fail to register.
+const TOPOLOGY_FALLBACK_POLL: Duration = Duration::from_secs(5);
 
 pub struct DriverConfig {
-    pub adapter_index: usize,
+    pub adapter_selection: AdapterSelection,
     pub base_port: u16,
     pub shards: u16,
     pub upstream_socks5: Option<SocketAddrV4>,
@@ -40,31 +50,185 @@ pub struct DriverConfig {
 pub fn list_adapters() -> Result<()> {
     let driver = Ndisapi::new("NDISRD")
         .map_err(|e| anyhow!("failed to open WinpkFilter driver (NDISRD): {e}"))?;
-    let adapters = driver.get_tcpip_bound_adapters_info()?;
-    for (idx, adapter) in adapters.iter().enumerate() {
-        let friendly = Ndisapi::get_friendly_adapter_name(adapter.get_name())
-            .unwrap_or_else(|_| adapter.get_name().to_owned());
-        println!("[{idx}] {friendly} ({})", adapter.get_name());
+    let adapters = enumerate_adapters(&driver)?;
+    if adapters.is_empty() {
+        println!("(no TCP/IP bound WinpkFilter adapters found)");
+        return Ok(());
+    }
+    for adapter in &adapters {
+        println!("{}", adapter.format_summary());
     }
     Ok(())
 }
 
-struct AdapterModeGuard<'a> {
+struct AttachedAdapter {
+    handle: HANDLE,
+    friendly_name: String,
+    device_name: String,
+}
+
+struct MultiAdapterGuard<'a> {
     driver: &'a Ndisapi,
-    adapter_handle: HANDLE,
+    attached: HashMap<usize, AttachedAdapter>,
+    warned_conflicts: HashSet<usize>,
     event: HANDLE,
     event_alive: Arc<AtomicBool>,
 }
 
-impl Drop for AdapterModeGuard<'_> {
+impl<'a> MultiAdapterGuard<'a> {
+    fn new(driver: &'a Ndisapi, event: HANDLE, event_alive: Arc<AtomicBool>) -> Self {
+        Self {
+            driver,
+            attached: HashMap::new(),
+            warned_conflicts: HashSet::new(),
+            event,
+            event_alive,
+        }
+    }
+
+    fn attached_count(&self) -> usize {
+        self.attached.len()
+    }
+
+    fn detach_handle(&mut self, handle_raw: usize) {
+        if let Some(info) = self.attached.remove(&handle_raw) {
+            let _ = self
+                .driver
+                .set_adapter_mode(info.handle, FilterFlags::default());
+            let _ = self
+                .driver
+                .set_packet_event(info.handle, HANDLE::default());
+            info!(
+                "detached WinpkFilter adapter: {} ({})",
+                info.friendly_name, info.device_name
+            );
+        }
+    }
+
+    /// Reconciles active WinpkFilter outbound tunnel attachments against current Windows network topology.
+    /// In `Auto` mode, occupied or transient-error adapters are warned once & skipped;
+    /// in `Manual` mode, conflicts fail fast.
+    fn reconcile(&mut self, selection: &AdapterSelection, force: bool) -> Result<()> {
+        let all = enumerate_adapters(self.driver)?;
+        let desired: Vec<&AdapterDescriptor> =
+            select_target_adapters(&all, selection).map_err(|msg| anyhow!(msg))?;
+
+        let desired_handles: HashSet<usize> = desired.iter().map(|a| a.handle_raw).collect();
+        self.warned_conflicts
+            .retain(|h| desired_handles.contains(h));
+
+        let current_keys: HashSet<usize> = self.attached.keys().copied().collect();
+        let plan = compute_reconcile_plan(&current_keys, &desired);
+
+        for handle_raw in plan.to_detach {
+            self.detach_handle(handle_raw);
+        }
+
+        for pos in plan.to_attach_indices {
+            let target = desired[pos];
+            let handle = HANDLE(target.handle_raw as *mut core::ffi::c_void);
+            let current_mode = match self.driver.get_adapter_mode(handle) {
+                Ok(mode) => mode,
+                Err(err) => {
+                    if selection.is_auto() {
+                        if self.warned_conflicts.insert(target.handle_raw) {
+                            warn!(
+                                "skipping adapter [{}] {} (get_adapter_mode failed: {err})",
+                                target.index, target.friendly_name
+                            );
+                        }
+                        continue;
+                    }
+                    return Err(anyhow!(
+                        "get_adapter_mode failed for adapter [{}] {}: {err}",
+                        target.index,
+                        target.friendly_name
+                    ));
+                }
+            };
+
+            if !current_mode.is_empty() && !force {
+                if selection.is_auto() {
+                    if self.warned_conflicts.insert(target.handle_raw) {
+                        warn!(
+                            "skipping adapter [{}] {}: already filtered by another WinpkFilter app (mode={current_mode:?}); pass --force to override",
+                            target.index, target.friendly_name
+                        );
+                    }
+                    continue;
+                }
+                return Err(anyhow!(
+                    "adapter [{}] {} is already being filtered (mode={current_mode:?}); stop the other WinpkFilter app or pass --force",
+                    target.index,
+                    target.friendly_name
+                ));
+            }
+
+            // Hairpin NAT only needs outbound (OnSend) interception; inbound traffic stays in kernel space.
+            if let Err(err) = self.driver.set_packet_event(handle, self.event) {
+                if selection.is_auto() {
+                    if self.warned_conflicts.insert(target.handle_raw) {
+                        warn!(
+                            "skipping adapter [{}] {} (set_packet_event failed: {err})",
+                            target.index, target.friendly_name
+                        );
+                    }
+                    continue;
+                }
+                return Err(anyhow!(
+                    "set_packet_event failed on adapter [{}] {}: {err}",
+                    target.index,
+                    target.friendly_name
+                ));
+            }
+
+            if let Err(err) = self
+                .driver
+                .set_adapter_mode(handle, FilterFlags::MSTCP_FLAG_SENT_TUNNEL)
+            {
+                let _ = self.driver.set_packet_event(handle, HANDLE::default());
+                if selection.is_auto() {
+                    if self.warned_conflicts.insert(target.handle_raw) {
+                        warn!(
+                            "skipping adapter [{}] {} (set_adapter_mode failed: {err})",
+                            target.index, target.friendly_name
+                        );
+                    }
+                    continue;
+                }
+                return Err(anyhow!(
+                    "set_adapter_mode failed on adapter [{}] {}: {err}",
+                    target.index,
+                    target.friendly_name
+                ));
+            }
+
+            self.warned_conflicts.remove(&target.handle_raw);
+            info!(
+                "attached WinpkFilter outbound tunnel: {}",
+                target.format_summary()
+            );
+            self.attached.insert(
+                target.handle_raw,
+                AttachedAdapter {
+                    handle,
+                    friendly_name: target.friendly_name.clone(),
+                    device_name: target.device_name.clone(),
+                },
+            );
+        }
+
+        Ok(())
+    }
+}
+
+impl Drop for MultiAdapterGuard<'_> {
     fn drop(&mut self) {
         self.event_alive.store(false, Ordering::SeqCst);
-        let _ = self
-            .driver
-            .set_adapter_mode(self.adapter_handle, FilterFlags::default());
-        let _ = self
-            .driver
-            .set_packet_event(self.adapter_handle, HANDLE::default());
+        let handles: Vec<usize> = self.attached.keys().copied().collect();
+        for h in handles {
+            self.detach_handle(h);
+        }
         unsafe {
             let _ = CloseHandle(self.event);
         }
@@ -233,47 +397,53 @@ pub fn run_packet_loop(
 ) -> Result<()> {
     let driver = Ndisapi::new("NDISRD")
         .map_err(|e| anyhow!("failed to open WinpkFilter driver (NDISRD): {e}"))?;
-    let adapters = driver.get_tcpip_bound_adapters_info()?;
-    let adapter = adapters.get(cfg.adapter_index).ok_or_else(|| {
-        anyhow!(
-            "adapter index {} out of range (0..{})",
-            cfg.adapter_index,
-            adapters.len()
-        )
-    })?;
-    let adapter_handle = adapter.get_handle();
-
-    let current_mode = driver.get_adapter_mode(adapter_handle)?;
-    if !current_mode.is_empty() && !cfg.force {
-        return Err(anyhow!(
-            "adapter [{}] is already being filtered (mode={current_mode:?}); stop the other WinpkFilter app or pass --force",
-            cfg.adapter_index
-        ));
-    }
-
-    let friendly = Ndisapi::get_friendly_adapter_name(adapter.get_name())
-        .unwrap_or_else(|_| adapter.get_name().to_owned());
-    info!(
-        "attaching WinpkFilter outbound tunnel on adapter [{}]: {friendly}",
-        cfg.adapter_index
-    );
 
     let event = unsafe { CreateEventW(None, true, false, PCWSTR::null())? };
     let event_alive = Arc::new(AtomicBool::new(true));
-    // IMPORTANT: `_guard` MUST be declared before `lookup` so Rust's reverse drop order
-    // joins the L2 lookup thread before `CloseHandle(event)` executes.
-    let _guard = AdapterModeGuard {
-        driver: &driver,
-        adapter_handle,
-        event,
-        event_alive: Arc::clone(&event_alive),
+    let event_raw = event.0 as usize;
+
+    // IMPORTANT: Rust drops locals in reverse declaration order:
+    // 1. `lookup` joins the L2 lookup thread
+    // 2. `_net_monitor` cancels Windows IP Helper change notifications and waits for callbacks
+    // 3. `guard` sets `event_alive = false`, detaches all adapters, and calls `CloseHandle(event)`
+    let mut guard = MultiAdapterGuard::new(&driver, event, Arc::clone(&event_alive));
+
+    guard.reconcile(&cfg.adapter_selection, cfg.force)?;
+    if guard.attached_count() == 0 {
+        if cfg.adapter_selection.is_auto() {
+            warn!(
+                "no active physical IPv4 adapters available right now; standing by for network connection"
+            );
+        } else {
+            return Err(anyhow!("no matching adapters could be attached"));
+        }
+    }
+
+    let topology_dirty = Arc::new(AtomicBool::new(false));
+    let _net_monitor = if cfg.adapter_selection.is_auto() {
+        match NetworkChangeMonitor::start(
+            Arc::clone(&topology_dirty),
+            event_raw,
+            Arc::clone(&event_alive),
+        ) {
+            Ok(mon) => {
+                info!(
+                    "dynamic multi-adapter hot-switch monitor active (NotifyIpInterfaceChange + NotifyUnicastIpAddressChange)"
+                );
+                Some(mon)
+            }
+            Err(err) => {
+                warn!(
+                    "Windows network change monitor unavailable ({err:#}); falling back to {}s periodic topology poll",
+                    TOPOLOGY_FALLBACK_POLL.as_secs()
+                );
+                None
+            }
+        }
+    } else {
+        None
     };
 
-    // Hairpin NAT only needs outbound (OnSend) interception; inbound traffic stays in kernel space.
-    driver.set_packet_event(adapter_handle, event)?;
-    driver.set_adapter_mode(adapter_handle, FilterFlags::MSTCP_FLAG_SENT_TUNNEL)?;
-
-    let event_raw = event.0 as usize;
     let running_ctrlc = Arc::clone(&running);
     let event_alive_ctrlc = Arc::clone(&event_alive);
     let _ = ctrlc::set_handler(move || {
@@ -310,9 +480,32 @@ pub fn run_packet_loop(
     let mut adapter_slots: Vec<usize> = Vec::with_capacity(BATCH_SIZE);
     let mut expired_slots: Vec<usize> = Vec::with_capacity(BATCH_SIZE);
     let mut last_sweep = Instant::now();
+    let mut debouncer = TopologyDebouncer::new(TOPOLOGY_DEBOUNCE, TOPOLOGY_MAX_DEFER);
+    let mut last_fallback_poll = Instant::now();
     let mut warned_lso = false;
 
     while running.load(Ordering::Relaxed) {
+        if cfg.adapter_selection.is_auto() {
+            let now = Instant::now();
+            if topology_dirty.swap(false, Ordering::AcqRel) {
+                debouncer.mark_dirty(now);
+            } else if _net_monitor.is_none()
+                && last_fallback_poll.elapsed() >= TOPOLOGY_FALLBACK_POLL
+            {
+                debouncer.mark_dirty(now);
+                last_fallback_poll = now;
+            }
+
+            if debouncer.take_if_due(now) {
+                let prev_count = guard.attached_count();
+                if let Err(err) = guard.reconcile(&cfg.adapter_selection, cfg.force) {
+                    warn!("adapter topology reconcile failed: {err:#}");
+                } else if guard.attached_count() == 0 && prev_count > 0 {
+                    warn!("all physical IPv4 adapters went offline; standing by for reconnect");
+                }
+            }
+        }
+
         flush_ready_packets(
             &driver,
             &nat,
@@ -327,8 +520,16 @@ pub fn run_packet_loop(
             last_sweep = Instant::now();
         }
 
-        if !lookup.has_ready() {
-            let _ = unsafe { WaitForSingleObject(event, 20) };
+        if !lookup.has_ready() && !topology_dirty.load(Ordering::Acquire) {
+            let wait_ms = if guard.attached_count() == 0
+                && pool.in_flight_len() == 0
+                && !debouncer.is_pending()
+            {
+                100
+            } else {
+                20
+            };
+            let _ = unsafe { WaitForSingleObject(event, wait_ms) };
         }
         if !running.load(Ordering::Relaxed) {
             break;
@@ -348,6 +549,10 @@ pub fn run_packet_loop(
             &mut mstcp_slots,
             &mut adapter_slots,
         );
+
+        if guard.attached_count() == 0 {
+            continue;
+        }
 
         loop {
             let to_read = IntermediateBufferArrayMut::new(packets.iter_mut());
@@ -430,6 +635,11 @@ pub fn run_packet_loop(
             if last_sweep.elapsed() >= EXPIRED_SWEEP_INTERVAL {
                 flush_expired_packets(&driver, &nat, &mut pool, &mut expired_slots);
                 last_sweep = Instant::now();
+            }
+            if cfg.adapter_selection.is_auto()
+                && (topology_dirty.load(Ordering::Relaxed) || debouncer.is_due(Instant::now()))
+            {
+                break;
             }
         }
     }
