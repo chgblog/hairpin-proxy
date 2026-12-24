@@ -27,6 +27,7 @@ const BATCH_SIZE: usize = 64;
 const PENDING_CAPACITY: usize = 2048;
 const PENDING_TIMEOUT: Duration = Duration::from_millis(200);
 const EXPIRED_SWEEP_INTERVAL: Duration = Duration::from_millis(25);
+const BYPASS_TTL: Duration = Duration::from_secs(15);
 
 pub struct DriverConfig {
     pub adapter_index: usize,
@@ -80,6 +81,23 @@ enum PacketAction {
     DropDuplicate,
 }
 
+trait PacketFrame {
+    fn frame_data_mut(&mut self) -> &mut [u8];
+}
+
+impl PacketFrame for IntermediateBuffer {
+    fn frame_data_mut(&mut self) -> &mut [u8] {
+        self.get_data_mut()
+    }
+}
+
+#[cfg(test)]
+impl PacketFrame for Vec<u8> {
+    fn frame_data_mut(&mut self) -> &mut [u8] {
+        self.as_mut_slice()
+    }
+}
+
 struct PendingSlotMeta {
     generation: u64,
     key: NatKey,
@@ -89,27 +107,27 @@ struct PendingSlotMeta {
 
 /// Thread-local zero-copy pool holding deferred `IntermediateBuffer`s on the packet thread.
 /// Keeps non-Send `IntermediateBuffer` / `HANDLE` strictly confined to the WinpkFilter thread.
-struct PendingSlotPool {
-    buffers: Vec<IntermediateBuffer>,
+struct PendingSlotPool<B = IntermediateBuffer> {
+    buffers: Vec<B>,
     meta: Vec<Option<PendingSlotMeta>>,
     free_ids: Vec<usize>,
     in_flight: HashMap<NatKey, (usize, SocketAddrV4)>,
     next_gen: u64,
 }
 
-impl PendingSlotPool {
+impl<B: Default> PendingSlotPool<B> {
     fn new(capacity: usize) -> Self {
         Self {
-            buffers: (0..capacity)
-                .map(|_| IntermediateBuffer::default())
-                .collect(),
+            buffers: (0..capacity).map(|_| B::default()).collect(),
             meta: (0..capacity).map(|_| None).collect(),
             free_ids: (0..capacity).rev().collect(),
             in_flight: HashMap::with_capacity(capacity / 2),
             next_gen: 0,
         }
     }
+}
 
+impl<B> PendingSlotPool<B> {
     fn is_in_flight_same_dst(&self, key: &NatKey, dst: SocketAddrV4) -> bool {
         matches!(self.in_flight.get(key), Some((_, existing_dst)) if *existing_dst == dst)
     }
@@ -124,7 +142,7 @@ impl PendingSlotPool {
 
     fn defer(
         &mut self,
-        pkt: &mut IntermediateBuffer,
+        pkt: &mut B,
         key: NatKey,
         tcp: TcpPacketMeta,
         now: Instant,
@@ -145,7 +163,7 @@ impl PendingSlotPool {
         Some((slot_id, generation))
     }
 
-    fn cancel_defer(&mut self, pkt: &mut IntermediateBuffer, slot_id: usize) {
+    fn cancel_defer(&mut self, pkt: &mut B, slot_id: usize) {
         std::mem::swap(pkt, &mut self.buffers[slot_id]);
         if let Some(m) = self.meta[slot_id].take() {
             if self.in_flight.get(&m.key).map(|(id, _)| *id) == Some(slot_id) {
@@ -155,22 +173,22 @@ impl PendingSlotPool {
         self.free_ids.push(slot_id);
     }
 
-    fn matches_generation(&self, slot_id: usize, generation: u64) -> Option<TcpPacketMeta> {
+    fn matches_generation(&self, slot_id: usize, generation: u64) -> Option<(NatKey, TcpPacketMeta)> {
         let m = self.meta.get(slot_id)?.as_ref()?;
         if m.generation == generation {
-            Some(m.tcp)
+            Some((m.key, m.tcp))
         } else {
             None
         }
     }
 
-    fn release(&mut self, slot_id: usize) {
-        if let Some(m) = self.meta[slot_id].take() {
-            if self.in_flight.get(&m.key).map(|(id, _)| *id) == Some(slot_id) {
-                self.in_flight.remove(&m.key);
-            }
-            self.free_ids.push(slot_id);
+    fn release(&mut self, slot_id: usize) -> Option<PendingSlotMeta> {
+        let m = self.meta[slot_id].take()?;
+        if self.in_flight.get(&m.key).map(|(id, _)| *id) == Some(slot_id) {
+            self.in_flight.remove(&m.key);
         }
+        self.free_ids.push(slot_id);
+        Some(m)
     }
 
     fn collect_expired(&self, now: Instant, max_age: Duration, out: &mut Vec<usize>, limit: usize) {
@@ -274,7 +292,6 @@ pub fn run_packet_loop(
     };
     let mut lookup = CoalescedLookupEngine::spawn(
         lookup_cfg,
-        Arc::clone(&nat),
         matcher,
         Arc::clone(&process_cache),
         WindowsProcessTableProvider::default(),
@@ -283,7 +300,7 @@ pub fn run_packet_loop(
         },
     )?;
 
-    let mut pool = PendingSlotPool::new(PENDING_CAPACITY);
+    let mut pool = PendingSlotPool::<IntermediateBuffer>::new(PENDING_CAPACITY);
     let mut packets: Vec<IntermediateBuffer> = (0..BATCH_SIZE)
         .map(|_| IntermediateBuffer::default())
         .collect();
@@ -298,6 +315,7 @@ pub fn run_packet_loop(
     while running.load(Ordering::Relaxed) {
         flush_ready_packets(
             &driver,
+            &nat,
             &lookup,
             &mut pool,
             &mut ready_buf,
@@ -305,7 +323,7 @@ pub fn run_packet_loop(
             &mut adapter_slots,
         );
         if last_sweep.elapsed() >= EXPIRED_SWEEP_INTERVAL {
-            flush_expired_packets(&driver, &mut pool, &mut expired_slots);
+            flush_expired_packets(&driver, &nat, &mut pool, &mut expired_slots);
             last_sweep = Instant::now();
         }
 
@@ -323,6 +341,7 @@ pub fn run_packet_loop(
 
         flush_ready_packets(
             &driver,
+            &nat,
             &lookup,
             &mut pool,
             &mut ready_buf,
@@ -400,12 +419,17 @@ pub fn run_packet_loop(
             if lookup.has_ready() {
                 flush_ready_packets(
                     &driver,
+                    &nat,
                     &lookup,
                     &mut pool,
                     &mut ready_buf,
                     &mut mstcp_slots,
                     &mut adapter_slots,
                 );
+            }
+            if last_sweep.elapsed() >= EXPIRED_SWEEP_INTERVAL {
+                flush_expired_packets(&driver, &nat, &mut pool, &mut expired_slots);
+                last_sweep = Instant::now();
             }
         }
     }
@@ -445,7 +469,7 @@ fn process_outbound_packet(
     cfg: &DriverConfig,
     nat: &NatTable,
     lookup: &CoalescedLookupEngine,
-    pool: &mut PendingSlotPool,
+    pool: &mut PendingSlotPool<IntermediateBuffer>,
     warned_lso: &mut bool,
 ) -> PacketAction {
     let frame = pkt.get_data_mut();
@@ -516,7 +540,8 @@ fn process_outbound_packet(
 
     let now = Instant::now();
     let Some((slot_id, generation)) = pool.defer(pkt, key, meta, now) else {
-        // PendingSlotPool exhausted: fail-open to NIC instead of blocking hot path.
+        // PendingSlotPool exhausted: fail-open to NIC and cache bypass so SYN retries stay direct.
+        nat.insert_bypass(key, dst, BYPASS_TTL);
         return PacketAction::ToAdapter;
     };
 
@@ -536,14 +561,72 @@ fn process_outbound_packet(
         PacketAction::Deferred
     } else {
         pool.cancel_defer(pkt, slot_id);
+        nat.insert_bypass(key, dst, BYPASS_TTL);
         PacketAction::ToAdapter
+    }
+}
+
+/// Validates slot generation before committing any L2 decision to `NatTable`.
+///
+/// The packet thread is the sole writer to `NatTable`, guaranteeing that:
+/// 1. Stale L2 outcomes whose slots were already expired and failed-open never leave orphan
+///    `Proxy` entries in `NatTable` (preventing subsequent third-handshake ACKs from being
+///    redirected to the local listener and killed with RST).
+/// 2. Valid `Proxy` entries are always committed before the rewritten SYN is injected into MSTCP,
+///    so `proxy.rs`'s `accept()` can never outrace NAT insertion.
+fn apply_lookup_outcome<B: PacketFrame>(
+    outcome: LookupOutcome,
+    nat: &NatTable,
+    pool: &mut PendingSlotPool<B>,
+    bypass_ttl: Duration,
+    mstcp_slots: &mut Vec<usize>,
+    adapter_slots: &mut Vec<usize>,
+) {
+    let Some((key, tcp_meta)) = pool.matches_generation(outcome.slot_id, outcome.generation) else {
+        // Slot was already expired and reclaimed; ignore stale outcome without touching NatTable.
+        return;
+    };
+    let orig_dst = SocketAddrV4::new(tcp_meta.dst_ip, tcp_meta.dst_port);
+    match outcome.decision {
+        ResolveDecision::Proxy { proxy_port } => {
+            if nat.insert_from_l2(key, orig_dst, proxy_port) {
+                rewrite_forward_hairpin(
+                    pool.buffers[outcome.slot_id].frame_data_mut(),
+                    &tcp_meta,
+                    proxy_port,
+                );
+                mstcp_slots.push(outcome.slot_id);
+            } else {
+                // Another active flow already owns this `(local_ip, app_port)`; fail open.
+                adapter_slots.push(outcome.slot_id);
+            }
+        }
+        ResolveDecision::Bypass => {
+            nat.insert_bypass(key, orig_dst, bypass_ttl);
+            adapter_slots.push(outcome.slot_id);
+        }
+    }
+}
+
+fn expire_pending_slot<B>(
+    slot_id: usize,
+    nat: &NatTable,
+    pool: &mut PendingSlotPool<B>,
+    bypass_ttl: Duration,
+) {
+    if let Some(m) = pool.release(slot_id) {
+        // Record a short bypass negative-cache entry so SYN retransmissions for this already
+        // failed-open 4-tuple stay direct instead of splitting the handshake with the proxy.
+        let orig_dst = SocketAddrV4::new(m.tcp.dst_ip, m.tcp.dst_port);
+        nat.insert_bypass(m.key, orig_dst, bypass_ttl);
     }
 }
 
 fn flush_ready_packets(
     driver: &Ndisapi,
+    nat: &NatTable,
     lookup: &CoalescedLookupEngine,
-    pool: &mut PendingSlotPool,
+    pool: &mut PendingSlotPool<IntermediateBuffer>,
     ready_buf: &mut Vec<LookupOutcome>,
     mstcp_slots: &mut Vec<usize>,
     adapter_slots: &mut Vec<usize>,
@@ -553,23 +636,14 @@ fn flush_ready_packets(
         adapter_slots.clear();
 
         for &outcome in ready_buf.iter() {
-            let Some(tcp_meta) = pool.matches_generation(outcome.slot_id, outcome.generation) else {
-                // Slot was already expired and reclaimed; ignore stale outcome.
-                continue;
-            };
-            match outcome.decision {
-                ResolveDecision::Proxy { proxy_port } => {
-                    rewrite_forward_hairpin(
-                        pool.buffers[outcome.slot_id].get_data_mut(),
-                        &tcp_meta,
-                        proxy_port,
-                    );
-                    mstcp_slots.push(outcome.slot_id);
-                }
-                ResolveDecision::Bypass => {
-                    adapter_slots.push(outcome.slot_id);
-                }
-            }
+            apply_lookup_outcome(
+                outcome,
+                nat,
+                pool,
+                BYPASS_TTL,
+                mstcp_slots,
+                adapter_slots,
+            );
         }
 
         if !mstcp_slots.is_empty() {
@@ -597,14 +671,15 @@ fn flush_ready_packets(
         }
 
         for &slot_id in mstcp_slots.iter().chain(adapter_slots.iter()) {
-            pool.release(slot_id);
+            let _ = pool.release(slot_id);
         }
     }
 }
 
 fn flush_expired_packets(
     driver: &Ndisapi,
-    pool: &mut PendingSlotPool,
+    nat: &NatTable,
+    pool: &mut PendingSlotPool<IntermediateBuffer>,
     expired_slots: &mut Vec<usize>,
 ) {
     if pool.in_flight_len() == 0 {
@@ -626,14 +701,14 @@ fn flush_expired_packets(
             warn!("expired fail-open send_packets_to_adapters_unsorted failed: {err}");
         }
         for &slot_id in expired_slots.iter() {
-            pool.release(slot_id);
+            expire_pending_slot(slot_id, nat, pool, BYPASS_TTL);
         }
     }
 }
 
 fn drain_all_pending_to_adapter(
     driver: &Ndisapi,
-    pool: &mut PendingSlotPool,
+    pool: &mut PendingSlotPool<IntermediateBuffer>,
     slots: &mut Vec<usize>,
 ) {
     loop {
@@ -647,7 +722,7 @@ fn drain_all_pending_to_adapter(
         }
         let _ = driver.send_packets_to_adapters_unsorted::<BATCH_SIZE>(&to_adapter, slots.len());
         for &slot_id in slots.iter() {
-            pool.release(slot_id);
+            let _ = pool.release(slot_id);
         }
     }
 }
@@ -658,4 +733,194 @@ fn should_bypass_ip(ip: Ipv4Addr) -> bool {
         || ip.is_broadcast()
         || ip.is_link_local()
         || ip.is_unspecified()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::packet::ETH_HDR_LEN;
+
+    fn build_syn_frame(
+        src_ip: Ipv4Addr,
+        src_port: u16,
+        dst_ip: Ipv4Addr,
+        dst_port: u16,
+    ) -> Vec<u8> {
+        let mut frame = vec![0u8; 60];
+        frame[0..6].copy_from_slice(&[0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]);
+        frame[6..12].copy_from_slice(&[0x11, 0x22, 0x33, 0x44, 0x55, 0x66]);
+        frame[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+
+        let ip = &mut frame[ETH_HDR_LEN..ETH_HDR_LEN + 20];
+        ip[0] = 0x45;
+        ip[2..4].copy_from_slice(&40u16.to_be_bytes());
+        ip[8] = 64;
+        ip[9] = 6; // TCP
+        ip[12..16].copy_from_slice(&src_ip.octets());
+        ip[16..20].copy_from_slice(&dst_ip.octets());
+
+        let tcp = &mut frame[ETH_HDR_LEN + 20..ETH_HDR_LEN + 40];
+        tcp[0..2].copy_from_slice(&src_port.to_be_bytes());
+        tcp[2..4].copy_from_slice(&dst_port.to_be_bytes());
+        tcp[12] = 0x50;
+        tcp[13] = 0x02; // SYN
+        frame
+    }
+
+    #[test]
+    fn stale_proxy_outcome_after_timeout_fail_open_does_not_poison_nat() {
+        let local_ip = Ipv4Addr::new(192, 168, 1, 10);
+        let remote_ip = Ipv4Addr::new(93, 184, 216, 34);
+        let app_port = 54321;
+        let dst_port = 443;
+        let key = NatKey { local_ip, app_port };
+        let dst = SocketAddrV4::new(remote_ip, dst_port);
+
+        let nat = NatTable::new();
+        let mut pool = PendingSlotPool::<Vec<u8>>::new(8);
+
+        let mut syn_frame = build_syn_frame(local_ip, app_port, remote_ip, dst_port);
+        let ParseResult::Tcp(meta) = parse_ipv4_tcp(&syn_frame) else {
+            panic!("expected valid TCP SYN");
+        };
+        let (slot_id, generation) = pool
+            .defer(&mut syn_frame, key, meta, Instant::now())
+            .expect("pool has free slot");
+
+        // Driver sweeps the expired slot (>200ms) and fails the original SYN open to the NIC.
+        expire_pending_slot(slot_id, &nat, &mut pool, BYPASS_TTL);
+
+        // L2 finishes late and pushes a Proxy outcome for the expired (slot_id, generation).
+        let mut mstcp_slots = Vec::new();
+        let mut adapter_slots = Vec::new();
+        apply_lookup_outcome(
+            LookupOutcome {
+                slot_id,
+                generation,
+                decision: ResolveDecision::Proxy { proxy_port: 18080 },
+            },
+            &nat,
+            &mut pool,
+            BYPASS_TTL,
+            &mut mstcp_slots,
+            &mut adapter_slots,
+        );
+
+        assert!(mstcp_slots.is_empty());
+        assert!(adapter_slots.is_empty());
+        // No stale Proxy entry exists in NatTable: third-handshake ACK (is_syn_only = false)
+        // and any SYN retransmission (is_syn_only = true) both stay Bypass.
+        assert!(nat.get_and_touch(&key).is_none());
+        assert_eq!(nat.lookup_outbound(&key, dst, false), L1Decision::Bypass);
+        assert_eq!(nat.lookup_outbound(&key, dst, true), L1Decision::Bypass);
+    }
+
+    #[test]
+    fn valid_proxy_outcome_commits_nat_and_rewrites_before_mstcp_injection() {
+        let local_ip = Ipv4Addr::new(192, 168, 1, 10);
+        let remote_ip = Ipv4Addr::new(93, 184, 216, 34);
+        let app_port = 54322;
+        let dst_port = 443;
+        let key = NatKey { local_ip, app_port };
+        let dst = SocketAddrV4::new(remote_ip, dst_port);
+
+        let nat = NatTable::new();
+        let mut pool = PendingSlotPool::<Vec<u8>>::new(8);
+
+        let mut syn_frame = build_syn_frame(local_ip, app_port, remote_ip, dst_port);
+        let ParseResult::Tcp(meta) = parse_ipv4_tcp(&syn_frame) else {
+            panic!("expected valid TCP SYN");
+        };
+        let (slot_id, generation) = pool
+            .defer(&mut syn_frame, key, meta, Instant::now())
+            .expect("pool has free slot");
+
+        let mut mstcp_slots = Vec::new();
+        let mut adapter_slots = Vec::new();
+        apply_lookup_outcome(
+            LookupOutcome {
+                slot_id,
+                generation,
+                decision: ResolveDecision::Proxy { proxy_port: 18082 },
+            },
+            &nat,
+            &mut pool,
+            BYPASS_TTL,
+            &mut mstcp_slots,
+            &mut adapter_slots,
+        );
+
+        assert_eq!(mstcp_slots, vec![slot_id]);
+        assert!(adapter_slots.is_empty());
+
+        // NatTable already has the Proxy entry before the SYN is injected to MSTCP.
+        let snap = nat.get_and_touch(&key).expect("NAT entry committed");
+        assert_eq!(snap.orig_dst, dst);
+        assert_eq!(snap.proxy_port, 18082);
+
+        // Buffered SYN was rewritten for forward hairpin NAT.
+        let ParseResult::Tcp(rewritten) = parse_ipv4_tcp(&pool.buffers[slot_id]) else {
+            panic!("expected valid rewritten TCP SYN");
+        };
+        assert_eq!(rewritten.src_ip, remote_ip);
+        assert_eq!(rewritten.dst_ip, local_ip);
+        assert_eq!(rewritten.src_port, app_port);
+        assert_eq!(rewritten.dst_port, 18082);
+    }
+
+    #[test]
+    fn reused_slot_generation_blocks_stale_outcome_aba() {
+        let local_ip = Ipv4Addr::new(192, 168, 1, 10);
+        let remote1 = Ipv4Addr::new(93, 184, 216, 34);
+        let remote2 = Ipv4Addr::new(1, 1, 1, 1);
+        let key1 = NatKey {
+            local_ip,
+            app_port: 54323,
+        };
+        let key2 = NatKey {
+            local_ip,
+            app_port: 54324,
+        };
+
+        let nat = NatTable::new();
+        let mut pool = PendingSlotPool::<Vec<u8>>::new(1);
+
+        let mut syn1 = build_syn_frame(local_ip, key1.app_port, remote1, 443);
+        let ParseResult::Tcp(meta1) = parse_ipv4_tcp(&syn1) else {
+            panic!("expected valid SYN 1");
+        };
+        let (slot1, gen1) = pool.defer(&mut syn1, key1, meta1, Instant::now()).unwrap();
+        expire_pending_slot(slot1, &nat, &mut pool, BYPASS_TTL);
+
+        // Same slot_id is immediately reused by a newer connection with a higher generation.
+        let mut syn2 = build_syn_frame(local_ip, key2.app_port, remote2, 80);
+        let ParseResult::Tcp(meta2) = parse_ipv4_tcp(&syn2) else {
+            panic!("expected valid SYN 2");
+        };
+        let (slot2, gen2) = pool.defer(&mut syn2, key2, meta2, Instant::now()).unwrap();
+        assert_eq!(slot1, slot2);
+        assert_ne!(gen1, gen2);
+
+        // Stale Proxy outcome for gen1 must be ignored and must not corrupt slot2 or NatTable.
+        let mut mstcp_slots = Vec::new();
+        let mut adapter_slots = Vec::new();
+        apply_lookup_outcome(
+            LookupOutcome {
+                slot_id: slot1,
+                generation: gen1,
+                decision: ResolveDecision::Proxy { proxy_port: 18080 },
+            },
+            &nat,
+            &mut pool,
+            BYPASS_TTL,
+            &mut mstcp_slots,
+            &mut adapter_slots,
+        );
+
+        assert!(mstcp_slots.is_empty());
+        assert!(adapter_slots.is_empty());
+        assert!(nat.get_and_touch(&key1).is_none());
+        assert!(nat.get_and_touch(&key2).is_none());
+        assert!(pool.matches_generation(slot2, gen2).is_some());
+    }
 }

@@ -1,11 +1,10 @@
-use crate::nat::{NatKey, NatTable};
 use crate::process::{
     ProcessTableProvider, Proto, RuleMatcher, SocketOwner, TcpTableSnapshot, UdpTableSnapshot,
 };
 use crate::process_cache::ProcessCache;
 use anyhow::{Context, Result};
 use std::collections::{HashMap, VecDeque};
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -19,7 +18,6 @@ pub struct LookupConfig {
     pub max_batch: usize,
     pub max_retries: u8,
     pub max_pending_age: Duration,
-    pub bypass_ttl: Duration,
 }
 
 impl LookupConfig {
@@ -31,7 +29,6 @@ impl LookupConfig {
             max_batch: 512,
             max_retries: 1,
             max_pending_age: Duration::from_millis(200),
-            bypass_ttl: Duration::from_secs(15),
         }
     }
 }
@@ -115,9 +112,10 @@ struct LookupShared {
 /// Runs on a dedicated blocking OS thread (never starving Tokio workers) and drains
 /// all queued requests into a single `GetExtendedTcpTable` / `GetExtendedUdpTable`
 /// snapshot per burst, resolves `(PID, CreateTime)` precomputed rule decisions via
-/// the L3 ETW `ProcessCache` (falling back to on-demand queries on cache miss), writes
-/// decisions to the L1 `NatTable`, and signals the packet driver loop to batch-reinject
-/// deferred first packets.
+/// the L3 ETW `ProcessCache` (falling back to on-demand queries on cache miss),
+/// pushes `ResolveDecision` outcomes to the ready queue without mutating `NatTable`,
+/// and signals the packet driver loop (the sole writer to L1 `NatTable`) to validate
+/// slot generations, commit decisions, and batch-reinject deferred first packets.
 pub struct CoalescedLookupEngine {
     shared: Arc<LookupShared>,
     max_queue_len: usize,
@@ -127,7 +125,6 @@ pub struct CoalescedLookupEngine {
 impl CoalescedLookupEngine {
     pub fn spawn<P, W>(
         cfg: LookupConfig,
-        nat: Arc<NatTable>,
         matcher: Arc<RuleMatcher>,
         process_cache: Arc<ProcessCache>,
         provider: P,
@@ -150,15 +147,7 @@ impl CoalescedLookupEngine {
         let worker = thread::Builder::new()
             .name("l2-coalesced-lookup".to_owned())
             .spawn(move || {
-                worker_loop(
-                    shared_worker,
-                    nat,
-                    matcher,
-                    process_cache,
-                    cfg,
-                    provider,
-                    wake_driver,
-                );
+                worker_loop(shared_worker, matcher, process_cache, cfg, provider, wake_driver);
             })
             .context("failed to spawn L2 coalesced lookup worker thread")?;
 
@@ -275,7 +264,6 @@ fn evaluate_owner_with_cache<P: ProcessTableProvider>(
 
 fn worker_loop<P, W>(
     shared: Arc<LookupShared>,
-    nat: Arc<NatTable>,
     matcher: Arc<RuleMatcher>,
     process_cache: Arc<ProcessCache>,
     cfg: LookupConfig,
@@ -342,7 +330,7 @@ fn worker_loop<P, W>(
         retry_items.clear();
 
         for mut req in batch.drain(..) {
-            // Skip writing L1 for expired items; driver pool may already have failed them open.
+            // Skip resolving expired items; driver pool may already have failed them open.
             if req.enqueued_at.elapsed() >= cfg.max_pending_age {
                 resolved.push(LookupOutcome {
                     slot_id: req.slot_id,
@@ -370,12 +358,6 @@ fn worker_loop<P, W>(
                     retry_items.push(req);
                     continue;
                 }
-                let key = NatKey {
-                    local_ip: req.local_ip,
-                    app_port: req.local_port,
-                };
-                let orig_dst = SocketAddrV4::new(req.remote_ip, req.remote_port);
-                nat.insert_bypass(key, orig_dst, cfg.bypass_ttl);
                 resolved.push(LookupOutcome {
                     slot_id: req.slot_id,
                     generation: req.generation,
@@ -393,22 +375,11 @@ fn worker_loop<P, W>(
                 &shared.stats,
             );
 
-            let key = NatKey {
-                local_ip: req.local_ip,
-                app_port: req.local_port,
-            };
-            let orig_dst = SocketAddrV4::new(req.remote_ip, req.remote_port);
-
             let decision = if should_proxy {
                 let shard = req.local_port % cfg.shards.max(1);
                 let proxy_port = cfg.base_port + shard;
-                if nat.insert_from_l2(key, orig_dst, proxy_port) {
-                    ResolveDecision::Proxy { proxy_port }
-                } else {
-                    ResolveDecision::Bypass
-                }
+                ResolveDecision::Proxy { proxy_port }
             } else {
-                nat.insert_bypass(key, orig_dst, cfg.bypass_ttl);
                 ResolveDecision::Bypass
             };
 
@@ -446,7 +417,6 @@ fn worker_loop<P, W>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::nat::L1Decision;
     use crate::process::RuleSetConfig;
     use crate::process_cache::ProcessInfo;
     use std::sync::atomic::AtomicUsize;
@@ -551,7 +521,6 @@ mod tests {
             paths,
         };
 
-        let nat = Arc::new(NatTable::new());
         let matcher = Arc::new(RuleMatcher::with_self_pid(
             9999,
             vec!["curl.exe".into()],
@@ -562,7 +531,6 @@ mod tests {
         let wake_cloned = Arc::clone(&wake_count);
         let mut engine = CoalescedLookupEngine::spawn(
             cfg,
-            Arc::clone(&nat),
             matcher,
             process_cache,
             provider,
@@ -609,11 +577,6 @@ mod tests {
         let mut bypassed = 0;
         for out in outcomes {
             let port = 40000 + out.slot_id as u16;
-            let key = NatKey {
-                local_ip,
-                app_port: port,
-            };
-            let dst = SocketAddrV4::new(remote_ip, 443);
             if out.slot_id % 2 == 0 {
                 proxied += 1;
                 assert_eq!(
@@ -622,14 +585,9 @@ mod tests {
                         proxy_port: 18080 + (port % 4)
                     }
                 );
-                assert!(matches!(
-                    nat.lookup_outbound(&key, dst, true),
-                    L1Decision::Proxy(_)
-                ));
             } else {
                 bypassed += 1;
                 assert_eq!(out.decision, ResolveDecision::Bypass);
-                assert_eq!(nat.lookup_outbound(&key, dst, true), L1Decision::Bypass);
             }
         }
         assert_eq!(proxied, 250);
@@ -670,10 +628,8 @@ mod tests {
             paths: HashMap::new(),
         };
 
-        let nat = Arc::new(NatTable::new());
         let mut engine = CoalescedLookupEngine::spawn(
             LookupConfig::new(18080, 4),
-            nat,
             matcher,
             process_cache,
             provider,
@@ -753,10 +709,8 @@ mod tests {
             paths: HashMap::new(),
         };
 
-        let nat = Arc::new(NatTable::new());
         let mut engine = CoalescedLookupEngine::spawn(
             LookupConfig::new(18080, 4),
-            nat,
             matcher,
             process_cache,
             provider,
@@ -817,7 +771,6 @@ mod tests {
             paths,
         };
 
-        let nat = Arc::new(NatTable::new());
         let matcher = Arc::new(RuleMatcher::with_self_pid(
             9999,
             vec!["app.exe".into()],
@@ -826,7 +779,6 @@ mod tests {
         let process_cache = Arc::new(ProcessCache::new());
         let mut engine = CoalescedLookupEngine::spawn(
             LookupConfig::new(18080, 4),
-            nat,
             matcher,
             process_cache,
             provider,
@@ -888,7 +840,6 @@ mod tests {
             paths,
         };
 
-        let nat = Arc::new(NatTable::new());
         let matcher = Arc::new(RuleMatcher::with_self_pid(
             9999,
             vec!["curl.exe".into()],
@@ -897,7 +848,6 @@ mod tests {
         let process_cache = Arc::new(ProcessCache::new());
         let mut engine = CoalescedLookupEngine::spawn(
             LookupConfig::new(18080, 4),
-            nat,
             matcher,
             process_cache,
             provider,
@@ -931,7 +881,7 @@ mod tests {
     }
 
     #[test]
-    fn fail_open_bypass_and_l1_negative_cache_on_persistent_miss() {
+    fn fail_open_bypass_on_persistent_miss() {
         let local_ip = Ipv4Addr::new(192, 168, 1, 10);
         let remote_ip = Ipv4Addr::new(93, 184, 216, 34);
 
@@ -945,7 +895,6 @@ mod tests {
             paths: HashMap::new(),
         };
 
-        let nat = Arc::new(NatTable::new());
         let matcher = Arc::new(RuleMatcher::with_self_pid(
             9999,
             vec!["curl.exe".into()],
@@ -954,7 +903,6 @@ mod tests {
         let process_cache = Arc::new(ProcessCache::new());
         let mut engine = CoalescedLookupEngine::spawn(
             LookupConfig::new(18080, 4),
-            Arc::clone(&nat),
             matcher,
             process_cache,
             provider,
@@ -977,15 +925,54 @@ mod tests {
         let outcomes = wait_for_outcomes(&engine, 1);
         assert_eq!(outcomes.len(), 1);
         assert_eq!(outcomes[0].decision, ResolveDecision::Bypass);
+        engine.shutdown();
+    }
 
-        let key = NatKey {
-            local_ip,
-            app_port: 55556,
+    #[test]
+    fn expired_request_returns_bypass_without_snapshot() {
+        let local_ip = Ipv4Addr::new(192, 168, 1, 10);
+        let remote_ip = Ipv4Addr::new(93, 184, 216, 34);
+        let tcp_calls = Arc::new(AtomicUsize::new(0));
+        let udp_calls = Arc::new(AtomicUsize::new(0));
+
+        let provider = MockProvider {
+            tcp_calls: Arc::clone(&tcp_calls),
+            udp_calls: Arc::clone(&udp_calls),
+            path_calls: Arc::new(AtomicUsize::new(0)),
+            gate: None,
+            tcp_rows_by_call: vec![vec![(local_ip, 55557, remote_ip, 443, 4001, 0)]],
+            udp_rows: vec![],
+            paths: HashMap::new(),
         };
-        assert_eq!(
-            nat.lookup_outbound(&key, SocketAddrV4::new(remote_ip, 443), true),
-            L1Decision::Bypass
-        );
+
+        let matcher = Arc::new(RuleMatcher::with_self_pid(9999, vec![], vec![]));
+        let process_cache = Arc::new(ProcessCache::new());
+        let cfg = LookupConfig {
+            max_pending_age: Duration::ZERO,
+            ..LookupConfig::new(18080, 4)
+        };
+        let mut engine =
+            CoalescedLookupEngine::spawn(cfg, matcher, process_cache, provider, || {}).unwrap();
+
+        assert!(engine.enqueue(LookupRequest {
+            slot_id: 11,
+            generation: 3,
+            proto: Proto::Tcp,
+            local_ip,
+            local_port: 55557,
+            remote_ip,
+            remote_port: 443,
+            enqueued_at: Instant::now(),
+            retries: 0,
+        }));
+
+        let outcomes = wait_for_outcomes(&engine, 1);
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(outcomes[0].slot_id, 11);
+        assert_eq!(outcomes[0].generation, 3);
+        assert_eq!(outcomes[0].decision, ResolveDecision::Bypass);
+        assert_eq!(tcp_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(udp_calls.load(Ordering::SeqCst), 0);
         engine.shutdown();
     }
 }
