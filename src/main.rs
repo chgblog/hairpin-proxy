@@ -1,5 +1,6 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 
+mod lookup;
 mod nat;
 mod packet;
 mod process;

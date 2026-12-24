@@ -4,15 +4,15 @@
 
 > 完整架构设计与工程演进路线见 [`docs/architecture.md`](docs/architecture.md)。
 
-## 当前状态（MVP 骨架）
+## 当前状态
 
-当前仓库为可编译、可运行的 **TCP 发夹 NAT 最小骨架**，已实现：
+当前仓库已实现可编译、可运行的 **TCP 发夹 NAT + L2 异步合并查表引擎**：
 
 - **WinpkFilter 批量收发与出站单向拦截**：仅开启 `MSTCP_FLAG_SENT_TUNNEL`（避免无关入站流量跨内核/用户态拷贝），使用 `read_packets_unsorted` / `send_packets_to_*_unsorted` 批量处理，并通过 RAII 守卫在退出或异常时恢复网卡模式。
 - **L2/L3 发夹 NAT 与全量软件校验和**：互换 MAC 与 IPv4、改写端口，按 IPv4 `Total Length` 截取并重算 IPv4 / TCP 校验和（兼容 Checksum Offload，拒绝分片包）。
-- **无锁热路径 NAT 表**：基于 `DashMap` + 原子时间戳，热路径仅持共享读锁；区分未 accept、活跃与关闭宽限期（Grace Period），避免尾部 `FIN-ACK` / `RST` 丢失以及短时间端口复用错配。
+- **无锁热路径 L1 NAT 表（含 Bypass 负缓存）**：基于 `DashMap` + 原子时间戳，热路径仅持共享读锁；区分未 accept、活跃、关闭宽限期（Grace Period）与短 TTL Bypass 负缓存，避免尾部 `FIN-ACK` / `RST` 丢失、短时间端口复用错配以及未代理流重复穿透查表。
+- **L2 异步合并查表（Deferred + Coalesced Lookup）**：热路径遇到未知首包时通过线程本地 `PendingSlotPool` 零拷贝暂存（带 `generation` 防 ABA）并立即返回，绝不阻塞包循环；后台独立解析线程将并发涌入的多个请求合并为单次 `GetExtendedTcpTable` / `GetExtendedUdpTable` 快照拉取（复用 4 字节对齐缓冲区 + 批次内 PID 去重），写入 L1 后唤醒驱动线程批量回注，满载或超时自动 Fail-Open 放行。
 - **Tokio 多端口分片透明代理**：在 `0.0.0.0` 上并行绑定多个本地监听端口，按 `AppPort % shards` 分流；支持 RFC 1928 上游 SOCKS5 握手（含全流程超时）或直连调试模式。
-- **基础进程归属与防环路**：通过 `GetExtendedTcpTable` 四元组匹配 + `QueryFullProcessImageNameW` 获取完整路径，默认强制排除自身 PID，并支持 `--match-exe` / `--exclude-exe`。
 
 ## 快速开始（Windows）
 
@@ -57,7 +57,7 @@
 - [x] TCP L2/L3 发夹 NAT 核心改包、软件校验和与单元测试
 - [x] WinpkFilter 批量收发循环、冲突检测与 RAII 恢复
 - [x] Tokio 多端口分片监听 + 上游 SOCKS5 TCP CONNECT
-- [ ] L2 异步合并查表（Deferred + Coalesced `GetExtendedTcpTable`）
+- [x] L2 异步合并查表（Deferred + Coalesced `GetExtendedTcpTable` / `GetExtendedUdpTable`）
 - [ ] L3 ETW (`Microsoft-Windows-Kernel-Process`) 进程元数据缓存与进程树继承
 - [ ] UDP 透明发夹重定向与 SOCKS5 `UDP ASSOCIATE`
 - [ ] WinpkFilter Fast I/O 共享内存通道 + 内核静态过滤表前置分流
