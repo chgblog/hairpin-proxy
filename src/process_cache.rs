@@ -1135,7 +1135,7 @@ mod win_etw {
                 EnableTraceEx2(
                     control_handle,
                     &KERNEL_PROCESS_PROVIDER,
-                    EVENT_CONTROL_CODE_ENABLE_PROVIDER,
+                    EVENT_CONTROL_CODE_ENABLE_PROVIDER.0,
                     TRACE_LEVEL_INFORMATION as u8,
                     WINEVENT_KEYWORD_PROCESS,
                     0,

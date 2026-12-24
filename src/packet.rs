@@ -7,7 +7,7 @@ const IP_FRAG_MASK: u16 = 0x3fff; // More Fragments (0x2000) | Fragment Offset (
 const TCP_FLAG_SYN: u8 = 0x02;
 const TCP_FLAG_ACK: u8 = 0x10;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TcpPacketMeta {
     pub src_ip: Ipv4Addr,
     pub dst_ip: Ipv4Addr,
