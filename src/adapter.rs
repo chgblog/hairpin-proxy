@@ -381,9 +381,6 @@ mod win_adapters {
     use windows::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
     use windows::Win32::System::Threading::SetEvent;
 
-    /// Win32 `BOOLEAN` false value (`u8` in `windows` 0.62 `Notify*Change` signatures).
-    const WIN32_BOOLEAN_FALSE: u8 = 0;
-
     struct IpHelperAdapterMeta {
         guid: Option<String>,
         friendly_name: String,
@@ -417,7 +414,7 @@ mod win_adapters {
         lp_sockaddr: *const windows::Win32::Networking::WinSock::SOCKADDR,
         sockaddr_len: i32,
     ) -> Option<Ipv4Addr> {
-        if lp_sockaddr.is_null() || (sockaddr_len as usize) < size_of::<SOCKADDR_IN>() {
+        if lp_sockaddr.is_null() || sockaddr_len < size_of::<SOCKADDR_IN>() as i32 {
             return None;
         }
         let sa = unsafe { &*lp_sockaddr };
@@ -731,7 +728,7 @@ mod win_adapters {
                     AF_INET,
                     Some(on_ip_interface_change),
                     Some(ctx_ptr.cast::<c_void>()),
-                    WIN32_BOOLEAN_FALSE,
+                    false,
                     &mut if_handle,
                 )
             };
@@ -748,7 +745,7 @@ mod win_adapters {
                     AF_INET,
                     Some(on_unicast_ip_change),
                     Some(ctx_ptr.cast::<c_void>()),
-                    WIN32_BOOLEAN_FALSE,
+                    false,
                     &mut ip_handle,
                 )
             };
