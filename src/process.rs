@@ -1,5 +1,7 @@
-use crate::process_cache::{extract_exe_name, normalize_windows_path, ProcessInfo};
-use std::collections::HashMap;
+use crate::process_cache::{
+    canonicalize_windows_path, extract_exe_name, normalize_windows_path, ProcessInfo,
+};
+use std::collections::{HashMap, HashSet};
 use std::net::Ipv4Addr;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -8,14 +10,22 @@ pub enum Proto {
     Udp,
 }
 
+/// Socket owner identity from IP Helper (`dwOwningPid` + optional `liCreateTimestamp`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SocketOwner {
+    pub pid: u32,
+    /// Socket creation FILETIME (100ns ticks since 1601-01-01), or 0 when unavailable.
+    pub create_time: u64,
+}
+
 #[derive(Debug, Default)]
 pub struct TcpTableSnapshot {
-    /// Exact 4-tuple index: `(local_ip, local_port, remote_ip, remote_port) -> pid`
-    exact: HashMap<(Ipv4Addr, u16, Ipv4Addr, u16), u32>,
+    /// Exact 4-tuple index: `(local_ip, local_port, remote_ip, remote_port) -> SocketOwner`
+    exact: HashMap<(Ipv4Addr, u16, Ipv4Addr, u16), SocketOwner>,
     /// Fallback by `(local_ip, local_port)`
-    by_local: HashMap<(Ipv4Addr, u16), u32>,
+    by_local: HashMap<(Ipv4Addr, u16), SocketOwner>,
     /// Fallback by `local_port` for sockets bound to `0.0.0.0`
-    by_port_any: HashMap<u16, u32>,
+    by_port_any: HashMap<u16, SocketOwner>,
 }
 
 impl TcpTableSnapshot {
@@ -33,13 +43,40 @@ impl TcpTableSnapshot {
         remote_port: u16,
         pid: u32,
     ) {
+        self.insert_row_with_time(local_ip, local_port, remote_ip, remote_port, pid, 0);
+    }
+
+    pub fn insert_row_with_time(
+        &mut self,
+        local_ip: Ipv4Addr,
+        local_port: u16,
+        remote_ip: Ipv4Addr,
+        remote_port: u16,
+        pid: u32,
+        create_time: u64,
+    ) {
+        let owner = SocketOwner { pid, create_time };
         self.exact
-            .insert((local_ip, local_port, remote_ip, remote_port), pid);
+            .insert((local_ip, local_port, remote_ip, remote_port), owner);
         if local_ip.is_unspecified() {
-            self.by_port_any.entry(local_port).or_insert(pid);
+            self.by_port_any.entry(local_port).or_insert(owner);
         } else {
-            self.by_local.entry((local_ip, local_port)).or_insert(pid);
+            self.by_local.entry((local_ip, local_port)).or_insert(owner);
         }
+    }
+
+    pub fn lookup_owner(
+        &self,
+        local_ip: Ipv4Addr,
+        local_port: u16,
+        remote_ip: Ipv4Addr,
+        remote_port: u16,
+    ) -> Option<SocketOwner> {
+        self.exact
+            .get(&(local_ip, local_port, remote_ip, remote_port))
+            .copied()
+            .or_else(|| self.by_local.get(&(local_ip, local_port)).copied())
+            .or_else(|| self.by_port_any.get(&local_port).copied())
     }
 
     pub fn lookup(
@@ -49,18 +86,15 @@ impl TcpTableSnapshot {
         remote_ip: Ipv4Addr,
         remote_port: u16,
     ) -> Option<u32> {
-        self.exact
-            .get(&(local_ip, local_port, remote_ip, remote_port))
-            .copied()
-            .or_else(|| self.by_local.get(&(local_ip, local_port)).copied())
-            .or_else(|| self.by_port_any.get(&local_port).copied())
+        self.lookup_owner(local_ip, local_port, remote_ip, remote_port)
+            .map(|o| o.pid)
     }
 }
 
 #[derive(Debug, Default)]
 pub struct UdpTableSnapshot {
-    by_local: HashMap<(Ipv4Addr, u16), u32>,
-    by_port_any: HashMap<u16, u32>,
+    by_local: HashMap<(Ipv4Addr, u16), SocketOwner>,
+    by_port_any: HashMap<u16, SocketOwner>,
 }
 
 impl UdpTableSnapshot {
@@ -70,18 +104,33 @@ impl UdpTableSnapshot {
     }
 
     pub fn insert_row(&mut self, local_ip: Ipv4Addr, local_port: u16, pid: u32) {
+        self.insert_row_with_time(local_ip, local_port, pid, 0);
+    }
+
+    pub fn insert_row_with_time(
+        &mut self,
+        local_ip: Ipv4Addr,
+        local_port: u16,
+        pid: u32,
+        create_time: u64,
+    ) {
+        let owner = SocketOwner { pid, create_time };
         if local_ip.is_unspecified() {
-            self.by_port_any.entry(local_port).or_insert(pid);
+            self.by_port_any.entry(local_port).or_insert(owner);
         } else {
-            self.by_local.entry((local_ip, local_port)).or_insert(pid);
+            self.by_local.entry((local_ip, local_port)).or_insert(owner);
         }
     }
 
-    pub fn lookup(&self, local_ip: Ipv4Addr, local_port: u16) -> Option<u32> {
+    pub fn lookup_owner(&self, local_ip: Ipv4Addr, local_port: u16) -> Option<SocketOwner> {
         self.by_local
             .get(&(local_ip, local_port))
             .copied()
             .or_else(|| self.by_port_any.get(&local_port).copied())
+    }
+
+    pub fn lookup(&self, local_ip: Ipv4Addr, local_port: u16) -> Option<u32> {
+        self.lookup_owner(local_ip, local_port).map(|o| o.pid)
     }
 }
 
@@ -93,61 +142,109 @@ pub trait ProcessTableProvider: Send + 'static {
     /// On-demand fallback when a PID is missing from the L3 ETW cache.
     fn query_process_info(&self, pid: u32) -> Option<ProcessInfo> {
         let path = self.query_image_path(pid)?;
-        Some(ProcessInfo::new(pid, 0, 0, path))
+        Some(ProcessInfo::new_canonical(pid, 0, 0, path))
     }
 }
 
+/// Which rule tier produced a [`PrecomputedDecision`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuleMatchReason {
+    /// Highest priority: self PID, System (0/4), or user-configured `--exclude-pid`.
+    ForcedExcludePid,
+    /// Matched `--exclude-exe` or `--exclude-dir`.
+    ExcludeRule,
+    /// Matched `--exclude-tree` on self or an ancestor.
+    ExcludeTreeInherited,
+    /// Tier 1: exact normalized absolute path (e.g. `D:\EnvA\python.exe`).
+    ExactPath,
+    /// Tier 2: directory prefix (`D:\WorkTools\`) or glob wildcard (`D:\WorkTools\**`).
+    DirOrGlob,
+    /// Tier 2b: exact executable basename (e.g. `curl.exe`).
+    ExeName,
+    /// Tier 3: matched `--match-tree` directly on self.
+    TreeRuleDirect,
+    /// Tier 3: inherited proxy decision along `ParentPID` chain.
+    InheritedFromParent,
+    /// No include rules configured -> proxy all non-excluded processes.
+    DefaultProxy,
+    /// No include rule matched -> bypass.
+    DefaultBypass,
+}
+
+/// Precomputed per-process routing decision cached directly inside L3 `ProcessCache`.
+///
+/// Storing `propagate_exclude` and `propagate_proxy` alongside `should_proxy` makes
+/// child process inheritance strictly O(1) at `ProcessStart` time, even if earlier
+/// ancestors have already exited or had their PIDs reused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PrecomputedDecision {
+    pub should_proxy: bool,
+    pub propagate_exclude: bool,
+    pub propagate_proxy: bool,
+    pub reason: RuleMatchReason,
+}
+
 /// Structured process matching rule supporting exact full paths, directory prefixes,
-/// `*`/`?` globs, and bare executable basenames (case-insensitive on Windows paths).
+/// `*` / `?` / `**` globs, and bare executable basenames (case-insensitive on Windows paths).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProcessRule {
-    /// Exact normalized full path, e.g. `c:\program files\app\app.exe`
+    /// Exact normalized full path, e.g. `d:\enva\python.exe`
     ExactPath(String),
     /// Normalized directory prefix ending with `\`, e.g. `d:\worktools\`
     DirPrefix(String),
-    /// Glob pattern with `*` / `?` against full path (or basename if pattern has no `\`)
-    Glob { pattern: String, match_full_path: bool },
+    /// Glob pattern with `*` (single segment), `?` (single char), and `**` (recursive across `\`)
+    Glob {
+        pattern: String,
+        match_full_path: bool,
+    },
     /// Exact executable basename, e.g. `curl.exe`
     ExeName(String),
 }
 
 impl ProcessRule {
     /// Parses a general rule string:
-    /// - Contains `*` or `?` -> `Glob`
+    /// - Contains `*` or `?` -> `Glob` (canonicalizing any static directory prefix before wildcards)
     /// - Ends with `\` or `/` -> `DirPrefix`
     /// - Contains `\` or `/` -> `ExactPath`
     /// - Bare filename -> `ExeName`
     pub fn parse(raw: &str) -> Option<Self> {
-        let normalized = normalize_windows_path(raw).to_lowercase();
+        let normalized = normalize_windows_path(raw);
         if normalized.is_empty() {
             return None;
         }
         if normalized.contains('*') || normalized.contains('?') {
-            let match_full_path = normalized.contains('\\');
+            let pattern = canonicalize_glob_prefix(&normalized).to_lowercase();
+            let match_full_path = pattern.contains('\\');
             return Some(Self::Glob {
-                pattern: normalized,
+                pattern,
                 match_full_path,
             });
         }
         if normalized.ends_with('\\') {
-            return Some(Self::DirPrefix(normalized));
+            return Self::parse_dir(&normalized);
         }
         if normalized.contains('\\') {
-            return Some(Self::ExactPath(normalized));
+            let canonical = canonicalize_windows_path(&normalized).to_lowercase();
+            return Some(Self::ExactPath(canonical));
         }
-        Some(Self::ExeName(normalized))
+        Some(Self::ExeName(normalized.to_lowercase()))
     }
 
-    /// Parses an explicit directory prefix rule (appending trailing `\` if omitted).
+    /// Parses an explicit directory prefix rule (canonicalizing symlinks if present and
+    /// ensuring a trailing `\`).
     pub fn parse_dir(raw: &str) -> Option<Self> {
-        let mut normalized = normalize_windows_path(raw).to_lowercase();
-        if normalized.is_empty() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
             return None;
         }
-        if !normalized.ends_with('\\') {
-            normalized.push('\\');
+        let mut canonical = canonicalize_windows_path(trimmed).to_lowercase();
+        if canonical.is_empty() {
+            return None;
         }
-        Some(Self::DirPrefix(normalized))
+        if !canonical.ends_with('\\') {
+            canonical.push('\\');
+        }
+        Some(Self::DirPrefix(canonical))
     }
 
     pub fn matches(&self, info: &ProcessInfo) -> bool {
@@ -169,7 +266,7 @@ impl ProcessRule {
     }
 
     pub fn matches_path_str(&self, raw_path: &str) -> bool {
-        let lower = normalize_windows_path(raw_path).to_lowercase();
+        let lower = canonicalize_windows_path(raw_path).to_lowercase();
         let exe = extract_exe_name(&lower);
         match self {
             Self::ExactPath(path) => lower == *path,
@@ -189,52 +286,185 @@ impl ProcessRule {
     }
 }
 
-/// Iterative glob matcher supporting `*` (0+ chars) and `?` (single char).
-pub fn glob_match(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
-    let t: Vec<char> = text.chars().collect();
-    let (mut pi, mut ti) = (0usize, 0usize);
-    let mut star_pi: Option<usize> = None;
-    let mut star_ti: usize = 0;
-
-    while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
-            pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p[pi] == '*' {
-            star_pi = Some(pi);
-            star_ti = ti;
-            pi += 1;
-        } else if let Some(sp) = star_pi {
-            pi = sp + 1;
-            star_ti += 1;
-            ti = star_ti;
-        } else {
-            return false;
-        }
+/// If a glob pattern begins with a concrete directory prefix (e.g. `D:\LinkDir\**`),
+/// attempts to resolve symlinks on that prefix so it matches canonicalized process paths.
+fn canonicalize_glob_prefix(normalized_glob: &str) -> String {
+    let Some(first_wild) = normalized_glob.find(['*', '?']) else {
+        return normalized_glob.to_owned();
+    };
+    let prefix_slice = &normalized_glob[..first_wild];
+    let Some(last_sep) = prefix_slice.rfind('\\') else {
+        return normalized_glob.to_owned();
+    };
+    let static_dir = &normalized_glob[..=last_sep];
+    let rest = &normalized_glob[last_sep + 1..];
+    let mut resolved = canonicalize_windows_path(static_dir);
+    if !resolved.ends_with('\\') {
+        resolved.push('\\');
     }
-
-    while pi < p.len() && p[pi] == '*' {
-        pi += 1;
-    }
-    pi == p.len()
+    resolved.push_str(rest);
+    resolved
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GlobToken {
+    /// `**\` — matches zero or more directory segments (ending at a `\` boundary).
+    DoubleStarSlash,
+    /// `**` — matches any zero or more characters including `\`.
+    DoubleStar,
+    /// `*` — matches zero or more characters within a single path segment (never `\`).
+    Star,
+    /// `?` — matches any single character except `\`.
+    Question,
+    Literal(char),
+}
+
+fn tokenize_glob(pattern: &str) -> Vec<GlobToken> {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut tokens = Vec::with_capacity(chars.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] == '*' {
+            let mut stars = 1usize;
+            while i + stars < chars.len() && chars[i + stars] == '*' {
+                stars += 1;
+            }
+            if stars >= 2 {
+                i += stars;
+                if i < chars.len() && chars[i] == '\\' {
+                    tokens.push(GlobToken::DoubleStarSlash);
+                    i += 1;
+                } else {
+                    tokens.push(GlobToken::DoubleStar);
+                }
+            } else {
+                tokens.push(GlobToken::Star);
+                i += 1;
+            }
+        } else if chars[i] == '?' {
+            tokens.push(GlobToken::Question);
+            i += 1;
+        } else {
+            tokens.push(GlobToken::Literal(chars[i]));
+            i += 1;
+        }
+    }
+    tokens
+}
+
+/// Linear-space O(P*T) path-aware glob matcher for Windows normalized paths (`\` separator):
+/// - `*` matches 0+ chars within a single path segment (does NOT cross `\`)
+/// - `?` matches 1 char (not `\`)
+/// - `**` matches 0+ chars across directory boundaries (including `\`)
+/// - `**\` matches 0 or more intermediate directories (so `d:\work\**\*.exe` matches both
+///   `d:\work\a.exe` and `d:\work\sub\dir\a.exe`).
+pub fn glob_match(pattern: &str, text: &str) -> bool {
+    let tokens = tokenize_glob(pattern);
+    let t: Vec<char> = text.chars().collect();
+    let n = t.len();
+
+    let mut prev = vec![false; n + 1];
+    let mut curr = vec![false; n + 1];
+    prev[0] = true;
+
+    for tok in tokens {
+        curr.fill(false);
+        match tok {
+            GlobToken::Literal(c) => {
+                for j in 0..n {
+                    if prev[j] && t[j] == c {
+                        curr[j + 1] = true;
+                    }
+                }
+            }
+            GlobToken::Question => {
+                for j in 0..n {
+                    if prev[j] && t[j] != '\\' {
+                        curr[j + 1] = true;
+                    }
+                }
+            }
+            GlobToken::Star => {
+                let mut active = false;
+                for j in 0..=n {
+                    if prev[j] {
+                        active = true;
+                    }
+                    if active {
+                        curr[j] = true;
+                    }
+                    if j < n && t[j] == '\\' {
+                        active = false;
+                    }
+                }
+            }
+            GlobToken::DoubleStar => {
+                let mut active = false;
+                for j in 0..=n {
+                    if prev[j] {
+                        active = true;
+                    }
+                    if active {
+                        curr[j] = true;
+                    }
+                }
+            }
+            GlobToken::DoubleStarSlash => {
+                let mut active = false;
+                for j in 0..=n {
+                    if prev[j] {
+                        active = true;
+                        curr[j] = true;
+                    }
+                    if active && j < n && t[j] == '\\' {
+                        curr[j + 1] = true;
+                    }
+                }
+            }
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+
+    prev[n]
+}
+
+#[derive(Debug, Clone)]
 pub struct RuleSetConfig {
     pub include_exe: Vec<String>,
     pub include_dir: Vec<String>,
     pub include_tree: Vec<String>,
+    /// Explicitly excluded PIDs (highest priority, e.g. local upstream proxy client PIDs).
+    pub exclude_pid: Vec<u32>,
     pub exclude_exe: Vec<String>,
     pub exclude_dir: Vec<String>,
     pub exclude_tree: Vec<String>,
+    /// When true (default), processes matching `--match-exe` / `--match-dir` automatically
+    /// propagate their proxy rule down their `ParentPID` child tree.
     pub inherit_children: bool,
+}
+
+impl Default for RuleSetConfig {
+    fn default() -> Self {
+        Self {
+            include_exe: Vec::new(),
+            include_dir: Vec::new(),
+            include_tree: Vec::new(),
+            exclude_pid: Vec::new(),
+            exclude_exe: Vec::new(),
+            exclude_dir: Vec::new(),
+            exclude_tree: Vec::new(),
+            inherit_children: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct RuleMatcher {
     self_pid: u32,
-    include_rules: Vec<ProcessRule>,
+    exclude_pids: HashSet<u32>,
+    include_exact: Vec<ProcessRule>,
+    include_dir_or_glob: Vec<ProcessRule>,
+    include_exe_name: Vec<ProcessRule>,
     exclude_rules: Vec<ProcessRule>,
     include_tree_rules: Vec<ProcessRule>,
     exclude_tree_rules: Vec<ProcessRule>,
@@ -266,16 +496,26 @@ impl RuleMatcher {
     }
 
     pub fn from_config_with_self_pid(self_pid: u32, cfg: RuleSetConfig) -> Self {
-        let mut include_rules: Vec<ProcessRule> = cfg
-            .include_exe
-            .iter()
-            .filter_map(|s| ProcessRule::parse(s))
-            .collect();
-        include_rules.extend(
-            cfg.include_dir
-                .iter()
-                .filter_map(|s| ProcessRule::parse_dir(s)),
-        );
+        let mut include_exact = Vec::new();
+        let mut include_dir_or_glob = Vec::new();
+        let mut include_exe_name = Vec::new();
+
+        for raw in &cfg.include_exe {
+            if let Some(rule) = ProcessRule::parse(raw) {
+                match rule {
+                    ProcessRule::ExactPath(_) => include_exact.push(rule),
+                    ProcessRule::DirPrefix(_) | ProcessRule::Glob { .. } => {
+                        include_dir_or_glob.push(rule)
+                    }
+                    ProcessRule::ExeName(_) => include_exe_name.push(rule),
+                }
+            }
+        }
+        for raw in &cfg.include_dir {
+            if let Some(rule) = ProcessRule::parse_dir(raw) {
+                include_dir_or_glob.push(rule);
+            }
+        }
 
         let mut exclude_rules: Vec<ProcessRule> = cfg
             .exclude_exe
@@ -300,9 +540,14 @@ impl RuleMatcher {
             .filter_map(|s| ProcessRule::parse(s))
             .collect();
 
+        let exclude_pids: HashSet<u32> = cfg.exclude_pid.into_iter().collect();
+
         Self {
             self_pid,
-            include_rules,
+            exclude_pids,
+            include_exact,
+            include_dir_or_glob,
+            include_exe_name,
             exclude_rules,
             include_tree_rules,
             exclude_tree_rules,
@@ -310,11 +555,23 @@ impl RuleMatcher {
         }
     }
 
+    /// Returns `true` if `pid` is in the highest-priority forced exclusion list
+    /// (self PID, System Idle 0, System 4, or user-configured `--exclude-pid`).
+    pub fn is_forced_excluded_pid(&self, pid: u32) -> bool {
+        pid == self.self_pid || pid == 0 || pid == 4 || self.exclude_pids.contains(&pid)
+    }
+
     pub fn has_any_rules(&self) -> bool {
-        !self.include_rules.is_empty()
+        self.has_include_rules()
             || !self.exclude_rules.is_empty()
-            || !self.include_tree_rules.is_empty()
             || !self.exclude_tree_rules.is_empty()
+    }
+
+    pub fn has_include_rules(&self) -> bool {
+        !self.include_exact.is_empty()
+            || !self.include_dir_or_glob.is_empty()
+            || !self.include_exe_name.is_empty()
+            || !self.include_tree_rules.is_empty()
     }
 
     pub fn needs_process_tree(&self) -> bool {
@@ -323,73 +580,144 @@ impl RuleMatcher {
             || !self.exclude_tree_rules.is_empty()
     }
 
-    /// Evaluates full path, directory, glob, and process-tree rules against a resolved lineage
-    /// (`lineage[0]` is the owning process, followed by its validated ancestors).
+    fn match_direct_include(&self, info: &ProcessInfo) -> Option<RuleMatchReason> {
+        if self.include_exact.iter().any(|r| r.matches(info)) {
+            return Some(RuleMatchReason::ExactPath);
+        }
+        if self.include_dir_or_glob.iter().any(|r| r.matches(info)) {
+            return Some(RuleMatchReason::DirOrGlob);
+        }
+        if self.include_exe_name.iter().any(|r| r.matches(info)) {
+            return Some(RuleMatchReason::ExeName);
+        }
+        None
+    }
+
+    /// O(1) inductive rule evaluation executed when a process starts (or during hydration).
     ///
     /// Priority order:
-    /// 1. Self PID / System Idle (0) / System (4) -> always Bypass
-    /// 2. Direct exclude rules on self -> Bypass
-    /// 3. Exclude-tree rules on self or any ancestor -> Bypass
-    /// 4. If no include / include-tree rules configured -> Proxy
-    /// 5. Direct include rules on self -> Proxy
-    /// 6. Include-tree rules on self or any ancestor -> Proxy
-    /// 7. If `inherit_children` is enabled, include rules on any ancestor -> Proxy
-    /// 8. Otherwise -> Bypass
+    /// 0. Forced exclusion list (highest priority): self PID, System (0/4), `--exclude-pid`,
+    ///    `--exclude-exe` / `--exclude-dir`, and `--exclude-tree` (direct or inherited) -> Bypass
+    /// 1. Exact absolute path (`ExactPath`) -> Proxy
+    /// 2. Directory prefix / Glob (`DirPrefix` / `Glob` / `ExeName`) -> Proxy
+    /// 3. Direct `--match-tree` or inherited proxy decision along `ParentPID` chain -> Proxy
+    /// 4. If no include rules are configured -> Proxy; otherwise -> Bypass
+    pub fn evaluate_with_parent(
+        &self,
+        info: &ProcessInfo,
+        parent_decision: Option<PrecomputedDecision>,
+    ) -> PrecomputedDecision {
+        let inherited_exclude = parent_decision.is_some_and(|p| p.propagate_exclude);
+        let inherited_proxy = parent_decision.is_some_and(|p| p.propagate_proxy);
+
+        let self_exclude_tree = self.exclude_tree_rules.iter().any(|r| r.matches(info));
+        let propagate_exclude = inherited_exclude || self_exclude_tree;
+
+        let self_include_direct = self.match_direct_include(info);
+        let self_include_tree = self.include_tree_rules.iter().any(|r| r.matches(info));
+        let propagate_proxy = inherited_proxy
+            || self_include_tree
+            || (self.inherit_children && self_include_direct.is_some());
+
+        // Priority 0 (Highest): Forced exclusions to prevent proxy loops.
+        if self.is_forced_excluded_pid(info.pid) {
+            return PrecomputedDecision {
+                should_proxy: false,
+                propagate_exclude,
+                propagate_proxy,
+                reason: RuleMatchReason::ForcedExcludePid,
+            };
+        }
+        if self.exclude_rules.iter().any(|r| r.matches(info)) {
+            return PrecomputedDecision {
+                should_proxy: false,
+                propagate_exclude,
+                propagate_proxy,
+                reason: RuleMatchReason::ExcludeRule,
+            };
+        }
+        if propagate_exclude {
+            return PrecomputedDecision {
+                should_proxy: false,
+                propagate_exclude: true,
+                propagate_proxy,
+                reason: RuleMatchReason::ExcludeTreeInherited,
+            };
+        }
+
+        // No include rules configured -> proxy all non-excluded traffic.
+        if !self.has_include_rules() {
+            return PrecomputedDecision {
+                should_proxy: true,
+                propagate_exclude: false,
+                propagate_proxy: true,
+                reason: RuleMatchReason::DefaultProxy,
+            };
+        }
+
+        // Priority 1 & 2: Exact path > Dir prefix / Glob > ExeName.
+        if let Some(reason) = self_include_direct {
+            return PrecomputedDecision {
+                should_proxy: true,
+                propagate_exclude: false,
+                propagate_proxy,
+                reason,
+            };
+        }
+
+        // Priority 3: Direct tree match or inherited from parent.
+        if self_include_tree {
+            return PrecomputedDecision {
+                should_proxy: true,
+                propagate_exclude: false,
+                propagate_proxy: true,
+                reason: RuleMatchReason::TreeRuleDirect,
+            };
+        }
+        if inherited_proxy {
+            return PrecomputedDecision {
+                should_proxy: true,
+                propagate_exclude: false,
+                propagate_proxy: true,
+                reason: RuleMatchReason::InheritedFromParent,
+            };
+        }
+
+        PrecomputedDecision {
+            should_proxy: false,
+            propagate_exclude: false,
+            propagate_proxy: false,
+            reason: RuleMatchReason::DefaultBypass,
+        }
+    }
+
+    /// Evaluates full path, directory, glob, and process-tree rules against a resolved lineage
+    /// (`lineage[0]` is the owning process, followed by its validated ancestors).
     pub fn should_proxy_lineage(&self, pid: u32, lineage: &[ProcessInfo]) -> bool {
-        if pid == self.self_pid || pid == 0 || pid == 4 {
+        if self.is_forced_excluded_pid(pid) {
             return false;
         }
         if !self.has_any_rules() {
             return true;
         }
-        let Some(current) = lineage.first() else {
-            return false;
-        };
-
-        if self.exclude_rules.iter().any(|r| r.matches(current)) {
+        if lineage.is_empty() {
             return false;
         }
-        if !self.exclude_tree_rules.is_empty()
-            && lineage
-                .iter()
-                .any(|p| self.exclude_tree_rules.iter().any(|r| r.matches(p)))
-        {
-            return false;
+        let mut parent_dec: Option<PrecomputedDecision> = None;
+        for proc_info in lineage.iter().rev() {
+            let dec = self.evaluate_with_parent(proc_info, parent_dec);
+            parent_dec = Some(dec);
         }
-
-        if self.include_rules.is_empty() && self.include_tree_rules.is_empty() {
-            return true;
-        }
-
-        if self.include_rules.iter().any(|r| r.matches(current)) {
-            return true;
-        }
-        if !self.include_tree_rules.is_empty()
-            && lineage
-                .iter()
-                .any(|p| self.include_tree_rules.iter().any(|r| r.matches(p)))
-        {
-            return true;
-        }
-        if self.inherit_children
-            && lineage
-                .iter()
-                .skip(1)
-                .any(|p| self.include_rules.iter().any(|r| r.matches(p)))
-        {
-            return true;
-        }
-
-        false
+        parent_dec.is_some_and(|d| d.should_proxy)
     }
 
     /// Evaluates routing rules for a single PID without ancestor lineage.
-    /// `get_path` is only invoked when rules are configured.
+    /// `get_path` is only invoked when path/tree rules are configured.
     pub fn should_proxy_pid<F>(&self, pid: u32, get_path: F) -> bool
     where
         F: FnOnce(u32) -> Option<String>,
     {
-        if pid == self.self_pid || pid == 0 || pid == 4 {
+        if self.is_forced_excluded_pid(pid) {
             return false;
         }
         if !self.has_any_rules() {
@@ -398,33 +726,108 @@ impl RuleMatcher {
         let Some(path) = get_path(pid) else {
             return false;
         };
-        let info = ProcessInfo::new(pid, 0, 0, path);
-        self.should_proxy_lineage(pid, &[info])
+        let info = ProcessInfo::new_canonical(pid, 0, 0, path);
+        self.evaluate_with_parent(&info, None).should_proxy
     }
 }
 
 #[cfg(windows)]
 pub struct WindowsProcessTableProvider {
-    /// Reusable 4-byte-aligned buffer for `GetExtendedTcpTable` (avoids per-call alloc + size probe)
-    tcp_buf: Vec<u32>,
-    /// Reusable 4-byte-aligned buffer for `GetExtendedUdpTable`
-    udp_buf: Vec<u32>,
+    /// Reusable 8-byte-aligned buffer for `GetExtendedTcpTable` (`MIB_TCPTABLE_OWNER_MODULE`).
+    tcp_buf: Vec<u64>,
+    /// Reusable 8-byte-aligned buffer for `GetExtendedUdpTable` (`MIB_UDPTABLE_OWNER_MODULE`).
+    udp_buf: Vec<u64>,
 }
 
 #[cfg(windows)]
 impl Default for WindowsProcessTableProvider {
     fn default() -> Self {
         Self {
-            // 64 KiB initial TCP table buffer, 32 KiB initial UDP table buffer
-            tcp_buf: vec![0u32; 16 * 1024],
-            udp_buf: vec![0u32; 8 * 1024],
+            // 128 KiB initial TCP module table buffer, 64 KiB initial UDP module table buffer
+            tcp_buf: vec![0u64; 16 * 1024],
+            udp_buf: vec![0u64; 8 * 1024],
         }
     }
 }
 
 #[cfg(windows)]
-impl ProcessTableProvider for WindowsProcessTableProvider {
-    fn refresh_tcp(&mut self, out: &mut TcpTableSnapshot) -> bool {
+impl WindowsProcessTableProvider {
+    fn refresh_tcp_owner_module(&mut self, out: &mut TcpTableSnapshot) -> bool {
+        use std::mem::{offset_of, size_of};
+        use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
+        use windows::Win32::NetworkManagement::IpHelper::{
+            GetExtendedTcpTable, MIB_TCPROW_OWNER_MODULE, MIB_TCPTABLE_OWNER_MODULE,
+            MIB_TCP_STATE_LISTEN, TCP_TABLE_OWNER_MODULE_ALL,
+        };
+        use windows::Win32::Networking::WinSock::AF_INET;
+
+        let header_off = offset_of!(MIB_TCPTABLE_OWNER_MODULE, table);
+
+        for _ in 0..4 {
+            let mut cap = (self.tcp_buf.len() * size_of::<u64>()) as u32;
+            let status = unsafe {
+                GetExtendedTcpTable(
+                    Some(self.tcp_buf.as_mut_ptr().cast()),
+                    &mut cap,
+                    false,
+                    AF_INET.0 as u32,
+                    TCP_TABLE_OWNER_MODULE_ALL,
+                    0,
+                )
+            };
+            if status == ERROR_INSUFFICIENT_BUFFER.0 {
+                let needed_bytes = (cap as usize)
+                    .max(self.tcp_buf.len() * size_of::<u64>() * 2)
+                    .saturating_add(4096);
+                let needed_u64 = needed_bytes.div_ceil(size_of::<u64>());
+                self.tcp_buf.resize(needed_u64, 0);
+                continue;
+            }
+            if status != NO_ERROR.0 {
+                return false;
+            }
+
+            let byte_len = (cap as usize).min(self.tcp_buf.len() * size_of::<u64>());
+            if byte_len < header_off {
+                return false;
+            }
+            let num_entries = unsafe { *self.tcp_buf.as_ptr().cast::<u32>() } as usize;
+            let max_rows = (byte_len - header_off) / size_of::<MIB_TCPROW_OWNER_MODULE>();
+            let count = num_entries.min(max_rows);
+
+            // SAFETY: `self.tcp_buf` is `Vec<u64>` (8-byte aligned, matching MIB_TCPROW_OWNER_MODULE),
+            // and `header_off + count * size_of::<MIB_TCPROW_OWNER_MODULE>() <= byte_len`.
+            let rows = unsafe {
+                let rows_ptr = self
+                    .tcp_buf
+                    .as_ptr()
+                    .cast::<u8>()
+                    .add(header_off)
+                    .cast::<MIB_TCPROW_OWNER_MODULE>();
+                std::slice::from_raw_parts(rows_ptr, count)
+            };
+
+            for row in rows {
+                if row.dwState == MIB_TCP_STATE_LISTEN.0 as u32 {
+                    continue;
+                }
+                let lip = Ipv4Addr::from(row.dwLocalAddr.to_ne_bytes());
+                let lport = u16::from_be(row.dwLocalPort as u16);
+                let rip = Ipv4Addr::from(row.dwRemoteAddr.to_ne_bytes());
+                let rport = u16::from_be(row.dwRemotePort as u16);
+                let create_time = if row.liCreateTimestamp > 0 {
+                    row.liCreateTimestamp as u64
+                } else {
+                    0
+                };
+                out.insert_row_with_time(lip, lport, rip, rport, row.dwOwningPid, create_time);
+            }
+            return true;
+        }
+        false
+    }
+
+    fn refresh_tcp_owner_pid_fallback(&mut self, out: &mut TcpTableSnapshot) -> bool {
         use std::mem::{offset_of, size_of};
         use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
         use windows::Win32::NetworkManagement::IpHelper::{
@@ -433,11 +836,10 @@ impl ProcessTableProvider for WindowsProcessTableProvider {
         };
         use windows::Win32::Networking::WinSock::AF_INET;
 
-        out.clear();
         let header_off = offset_of!(MIB_TCPTABLE_OWNER_PID, table);
 
         for _ in 0..4 {
-            let mut cap = (self.tcp_buf.len() * size_of::<u32>()) as u32;
+            let mut cap = (self.tcp_buf.len() * size_of::<u64>()) as u32;
             let status = unsafe {
                 GetExtendedTcpTable(
                     Some(self.tcp_buf.as_mut_ptr().cast()),
@@ -450,26 +852,24 @@ impl ProcessTableProvider for WindowsProcessTableProvider {
             };
             if status == ERROR_INSUFFICIENT_BUFFER.0 {
                 let needed_bytes = (cap as usize)
-                    .max(self.tcp_buf.len() * size_of::<u32>() * 2)
+                    .max(self.tcp_buf.len() * size_of::<u64>() * 2)
                     .saturating_add(4096);
-                let needed_u32 = needed_bytes.div_ceil(size_of::<u32>());
-                self.tcp_buf.resize(needed_u32, 0);
+                let needed_u64 = needed_bytes.div_ceil(size_of::<u64>());
+                self.tcp_buf.resize(needed_u64, 0);
                 continue;
             }
             if status != NO_ERROR.0 {
                 return false;
             }
 
-            let byte_len = (cap as usize).min(self.tcp_buf.len() * size_of::<u32>());
+            let byte_len = (cap as usize).min(self.tcp_buf.len() * size_of::<u64>());
             if byte_len < header_off {
                 return false;
             }
-            let num_entries = self.tcp_buf[0] as usize;
+            let num_entries = unsafe { *self.tcp_buf.as_ptr().cast::<u32>() } as usize;
             let max_rows = (byte_len - header_off) / size_of::<MIB_TCPROW_OWNER_PID>();
             let count = num_entries.min(max_rows);
 
-            // SAFETY: `self.tcp_buf` is `Vec<u32>` (4-byte aligned, matching MIB_TCPROW_OWNER_PID),
-            // and `header_off + count * size_of::<MIB_TCPROW_OWNER_PID>() <= byte_len`.
             let rows = unsafe {
                 let rows_ptr = self
                     .tcp_buf
@@ -495,7 +895,75 @@ impl ProcessTableProvider for WindowsProcessTableProvider {
         false
     }
 
-    fn refresh_udp(&mut self, out: &mut UdpTableSnapshot) -> bool {
+    fn refresh_udp_owner_module(&mut self, out: &mut UdpTableSnapshot) -> bool {
+        use std::mem::{offset_of, size_of};
+        use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
+        use windows::Win32::NetworkManagement::IpHelper::{
+            GetExtendedUdpTable, MIB_UDPROW_OWNER_MODULE, MIB_UDPTABLE_OWNER_MODULE,
+            UDP_TABLE_OWNER_MODULE,
+        };
+        use windows::Win32::Networking::WinSock::AF_INET;
+
+        let header_off = offset_of!(MIB_UDPTABLE_OWNER_MODULE, table);
+
+        for _ in 0..4 {
+            let mut cap = (self.udp_buf.len() * size_of::<u64>()) as u32;
+            let status = unsafe {
+                GetExtendedUdpTable(
+                    Some(self.udp_buf.as_mut_ptr().cast()),
+                    &mut cap,
+                    false,
+                    AF_INET.0 as u32,
+                    UDP_TABLE_OWNER_MODULE,
+                    0,
+                )
+            };
+            if status == ERROR_INSUFFICIENT_BUFFER.0 {
+                let needed_bytes = (cap as usize)
+                    .max(self.udp_buf.len() * size_of::<u64>() * 2)
+                    .saturating_add(4096);
+                let needed_u64 = needed_bytes.div_ceil(size_of::<u64>());
+                self.udp_buf.resize(needed_u64, 0);
+                continue;
+            }
+            if status != NO_ERROR.0 {
+                return false;
+            }
+
+            let byte_len = (cap as usize).min(self.udp_buf.len() * size_of::<u64>());
+            if byte_len < header_off {
+                return false;
+            }
+            let num_entries = unsafe { *self.udp_buf.as_ptr().cast::<u32>() } as usize;
+            let max_rows = (byte_len - header_off) / size_of::<MIB_UDPROW_OWNER_MODULE>();
+            let count = num_entries.min(max_rows);
+
+            let rows = unsafe {
+                let rows_ptr = self
+                    .udp_buf
+                    .as_ptr()
+                    .cast::<u8>()
+                    .add(header_off)
+                    .cast::<MIB_UDPROW_OWNER_MODULE>();
+                std::slice::from_raw_parts(rows_ptr, count)
+            };
+
+            for row in rows {
+                let lip = Ipv4Addr::from(row.dwLocalAddr.to_ne_bytes());
+                let lport = u16::from_be(row.dwLocalPort as u16);
+                let create_time = if row.liCreateTimestamp > 0 {
+                    row.liCreateTimestamp as u64
+                } else {
+                    0
+                };
+                out.insert_row_with_time(lip, lport, row.dwOwningPid, create_time);
+            }
+            return true;
+        }
+        false
+    }
+
+    fn refresh_udp_owner_pid_fallback(&mut self, out: &mut UdpTableSnapshot) -> bool {
         use std::mem::{offset_of, size_of};
         use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
         use windows::Win32::NetworkManagement::IpHelper::{
@@ -503,11 +971,10 @@ impl ProcessTableProvider for WindowsProcessTableProvider {
         };
         use windows::Win32::Networking::WinSock::AF_INET;
 
-        out.clear();
         let header_off = offset_of!(MIB_UDPTABLE_OWNER_PID, table);
 
         for _ in 0..4 {
-            let mut cap = (self.udp_buf.len() * size_of::<u32>()) as u32;
+            let mut cap = (self.udp_buf.len() * size_of::<u64>()) as u32;
             let status = unsafe {
                 GetExtendedUdpTable(
                     Some(self.udp_buf.as_mut_ptr().cast()),
@@ -520,26 +987,24 @@ impl ProcessTableProvider for WindowsProcessTableProvider {
             };
             if status == ERROR_INSUFFICIENT_BUFFER.0 {
                 let needed_bytes = (cap as usize)
-                    .max(self.udp_buf.len() * size_of::<u32>() * 2)
+                    .max(self.udp_buf.len() * size_of::<u64>() * 2)
                     .saturating_add(4096);
-                let needed_u32 = needed_bytes.div_ceil(size_of::<u32>());
-                self.udp_buf.resize(needed_u32, 0);
+                let needed_u64 = needed_bytes.div_ceil(size_of::<u64>());
+                self.udp_buf.resize(needed_u64, 0);
                 continue;
             }
             if status != NO_ERROR.0 {
                 return false;
             }
 
-            let byte_len = (cap as usize).min(self.udp_buf.len() * size_of::<u32>());
+            let byte_len = (cap as usize).min(self.udp_buf.len() * size_of::<u64>());
             if byte_len < header_off {
                 return false;
             }
-            let num_entries = self.udp_buf[0] as usize;
+            let num_entries = unsafe { *self.udp_buf.as_ptr().cast::<u32>() } as usize;
             let max_rows = (byte_len - header_off) / size_of::<MIB_UDPROW_OWNER_PID>();
             let count = num_entries.min(max_rows);
 
-            // SAFETY: `self.udp_buf` is `Vec<u32>` (4-byte aligned, matching MIB_UDPROW_OWNER_PID),
-            // and `header_off + count * size_of::<MIB_UDPROW_OWNER_PID>() <= byte_len`.
             let rows = unsafe {
                 let rows_ptr = self
                     .udp_buf
@@ -559,14 +1024,35 @@ impl ProcessTableProvider for WindowsProcessTableProvider {
         }
         false
     }
+}
+
+#[cfg(windows)]
+impl ProcessTableProvider for WindowsProcessTableProvider {
+    fn refresh_tcp(&mut self, out: &mut TcpTableSnapshot) -> bool {
+        out.clear();
+        if self.refresh_tcp_owner_module(out) {
+            return true;
+        }
+        out.clear();
+        self.refresh_tcp_owner_pid_fallback(out)
+    }
+
+    fn refresh_udp(&mut self, out: &mut UdpTableSnapshot) -> bool {
+        out.clear();
+        if self.refresh_udp_owner_module(out) {
+            return true;
+        }
+        out.clear();
+        self.refresh_udp_owner_pid_fallback(out)
+    }
 
     fn query_image_path(&self, pid: u32) -> Option<String> {
         crate::process_cache::query_process_image_path_and_time(pid).map(|(p, _)| p)
     }
 
     fn query_process_info(&self, pid: u32) -> Option<ProcessInfo> {
-        let (path, create_time) = crate::process_cache::query_process_image_path_and_time(pid)?;
-        Some(ProcessInfo::new(pid, 0, create_time, path))
+        let (path, create_time, ppid) = crate::process_cache::query_process_metadata(pid)?;
+        Some(ProcessInfo::new(pid, ppid, create_time, path))
     }
 }
 
@@ -576,12 +1062,14 @@ mod tests {
     use crate::process_cache::{ProcessCache, MAX_TREE_DEPTH};
 
     #[test]
-    fn rule_types_exact_dir_glob_and_exe() {
-        let exact = ProcessRule::parse(r"C:\Apps\Tools\curl.exe").unwrap();
+    fn rule_types_exact_dir_glob_double_star_and_exe() {
+        // Exact absolute path isolates same-named executables across different directories.
+        let exact = ProcessRule::parse(r"D:\EnvA\python.exe").unwrap();
         assert!(matches!(exact, ProcessRule::ExactPath(_)));
-        assert!(exact.matches_path_str(r"c:/apps/tools/curl.exe"));
-        assert!(!exact.matches_path_str(r"C:\Other\curl.exe"));
+        assert!(exact.matches_path_str(r"d:/enva/python.exe"));
+        assert!(!exact.matches_path_str(r"D:\EnvB\python.exe"));
 
+        // Explicit / trailing-\ directory prefix.
         let dir = ProcessRule::parse(r"D:\WorkTools\").unwrap();
         assert!(matches!(dir, ProcessRule::DirPrefix(_)));
         assert!(dir.matches_path_str(r"d:\worktools\sub\bin\cli.exe"));
@@ -591,9 +1079,25 @@ mod tests {
         assert!(dir_explicit.matches_path_str(r"D:\WorkTools\a.exe"));
         assert!(!dir_explicit.matches_path_str(r"D:\WorkToolsExtra\a.exe"));
 
-        let glob_full = ProcessRule::parse(r"D:\WorkTools\*\bin\*.exe").unwrap();
-        assert!(glob_full.matches_path_str(r"d:\worktools\v2\bin\worker.exe"));
-        assert!(!glob_full.matches_path_str(r"d:\worktools\v2\lib\worker.dll"));
+        // Single `*` stays within a single directory segment; `**` crosses directories.
+        let single_star = ProcessRule::parse(r"D:\WorkTools\*.exe").unwrap();
+        assert!(single_star.matches_path_str(r"d:\worktools\cli.exe"));
+        assert!(!single_star.matches_path_str(r"d:\worktools\sub\cli.exe"));
+
+        let double_star_all = ProcessRule::parse(r"D:\WorkTools\**").unwrap();
+        assert!(double_star_all.matches_path_str(r"d:\worktools\cli.exe"));
+        assert!(double_star_all.matches_path_str(r"d:\worktools\a\b\cli.exe"));
+        assert!(!double_star_all.matches_path_str(r"d:\worktools2\cli.exe"));
+
+        let double_star_ext = ProcessRule::parse(r"D:\WorkTools\**\*.exe").unwrap();
+        assert!(double_star_ext.matches_path_str(r"d:\worktools\cli.exe"));
+        assert!(double_star_ext.matches_path_str(r"d:\worktools\v2\bin\worker.exe"));
+        assert!(!double_star_ext.matches_path_str(r"d:\worktools\v2\bin\worker.dll"));
+
+        let glob_segment = ProcessRule::parse(r"D:\WorkTools\*\bin\*.exe").unwrap();
+        assert!(glob_segment.matches_path_str(r"d:\worktools\v2\bin\worker.exe"));
+        assert!(!glob_segment.matches_path_str(r"d:\worktools\a\b\bin\worker.exe"));
+        assert!(!glob_segment.matches_path_str(r"d:\worktools\v2\lib\worker.dll"));
 
         let exe = ProcessRule::parse("curl.exe").unwrap();
         assert!(matches!(exe, ProcessRule::ExeName(_)));
@@ -602,21 +1106,31 @@ mod tests {
     }
 
     #[test]
-    fn rule_matcher_priority_and_self_pid_exclusion() {
+    fn rule_matcher_priority_self_pid_and_exclude_pid() {
         let matcher = RuleMatcher::from_config_with_self_pid(
             999,
             RuleSetConfig {
-                include_exe: vec!["curl.exe".into()],
+                include_exe: vec![r"D:\EnvA\python.exe".into(), "curl.exe".into()],
                 include_dir: vec![r"D:\WorkTools".into()],
+                exclude_pid: vec![7777, 8888],
                 exclude_exe: vec!["clash-*.exe".into()],
                 ..Default::default()
             },
         );
 
+        // Highest priority: self PID, System PIDs, and configured local proxy client PIDs.
         assert!(!matcher.should_proxy_pid(999, |_| Some(r"D:\WorkTools\curl.exe".into())));
         assert!(!matcher.should_proxy_pid(0, |_| Some(r"D:\WorkTools\curl.exe".into())));
         assert!(!matcher.should_proxy_pid(4, |_| Some(r"D:\WorkTools\curl.exe".into())));
+        assert!(!matcher.should_proxy_pid(7777, |_| Some(r"D:\EnvA\python.exe".into())));
+        assert!(!matcher.should_proxy_pid(8888, |_| Some(r"D:\WorkTools\curl.exe".into())));
         assert!(!matcher.should_proxy_pid(123, |_| Some(r"D:\WorkTools\clash-verge.exe".into())));
+
+        // Exact path isolates EnvA from EnvB.
+        assert!(matcher.should_proxy_pid(201, |_| Some(r"D:\EnvA\python.exe".into())));
+        assert!(!matcher.should_proxy_pid(202, |_| Some(r"D:\EnvB\python.exe".into())));
+
+        // ExeName & DirPrefix.
         assert!(matcher.should_proxy_pid(124, |_| Some(r"C:\Windows\System32\curl.exe".into())));
         assert!(matcher.should_proxy_pid(126, |_| Some(r"D:\WorkTools\nested\agent.exe".into())));
         assert!(!matcher.should_proxy_pid(125, |_| Some(r"C:\Windows\System32\notepad.exe".into())));
@@ -687,10 +1201,16 @@ mod tests {
         let rip1 = Ipv4Addr::new(93, 184, 216, 34);
         let rip2 = Ipv4Addr::new(1, 1, 1, 1);
 
-        tcp.insert_row(Ipv4Addr::UNSPECIFIED, 50000, Ipv4Addr::UNSPECIFIED, 0, 10);
-        tcp.insert_row(lip, 50000, rip1, 443, 20);
+        tcp.insert_row_with_time(Ipv4Addr::UNSPECIFIED, 50000, Ipv4Addr::UNSPECIFIED, 0, 10, 111);
+        tcp.insert_row_with_time(lip, 50000, rip1, 443, 20, 222);
 
-        assert_eq!(tcp.lookup(lip, 50000, rip1, 443), Some(20));
+        assert_eq!(
+            tcp.lookup_owner(lip, 50000, rip1, 443),
+            Some(SocketOwner {
+                pid: 20,
+                create_time: 222
+            })
+        );
         assert_eq!(tcp.lookup(lip, 50000, rip2, 443), Some(20));
         assert_eq!(
             tcp.lookup(Ipv4Addr::new(10, 0, 0, 2), 50000, rip2, 443),
@@ -698,9 +1218,15 @@ mod tests {
         );
 
         let mut udp = UdpTableSnapshot::default();
-        udp.insert_row(Ipv4Addr::UNSPECIFIED, 5353, 30);
-        udp.insert_row(lip, 5353, 40);
-        assert_eq!(udp.lookup(lip, 5353), Some(40));
+        udp.insert_row_with_time(Ipv4Addr::UNSPECIFIED, 5353, 30, 333);
+        udp.insert_row_with_time(lip, 5353, 40, 444);
+        assert_eq!(
+            udp.lookup_owner(lip, 5353),
+            Some(SocketOwner {
+                pid: 40,
+                create_time: 444
+            })
+        );
         assert_eq!(udp.lookup(Ipv4Addr::new(10, 0, 0, 2), 5353), Some(30));
     }
 }

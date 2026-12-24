@@ -47,7 +47,7 @@ struct Cli {
     #[arg(short, long)]
     upstream: Option<SocketAddrV4>,
 
-    /// Target process exact path, executable name, glob, or trailing-\ directory to proxy (repeatable)
+    /// Target process exact path, executable name, glob (`*`/`?`/`**`), or trailing-\ directory to proxy (repeatable)
     #[arg(long = "match-exe")]
     match_exe: Vec<String>,
 
@@ -58,6 +58,10 @@ struct Cli {
     /// Process-tree rule: proxy matching process and all descendant processes (repeatable)
     #[arg(long = "match-tree")]
     match_tree: Vec<String>,
+
+    /// Process ID to always bypass (highest priority, repeatable, e.g. local proxy client PID)
+    #[arg(long = "exclude-pid")]
+    exclude_pid: Vec<u32>,
 
     /// Process exact path, executable name, or glob to always bypass (highest priority, repeatable)
     #[arg(long = "exclude-exe")]
@@ -71,9 +75,13 @@ struct Cli {
     #[arg(long = "exclude-tree")]
     exclude_tree: Vec<String>,
 
-    /// Inherit all --match-exe / --match-dir rules to child processes automatically
+    /// Inherit --match-exe / --match-dir rules to child processes along ParentPID chain (enabled by default)
     #[arg(long)]
     inherit_children: bool,
+
+    /// Disable automatic child-process inheritance for --match-exe / --match-dir rules
+    #[arg(long)]
+    no_inherit_children: bool,
 
     /// Disable real-time ETW process cache (use ToolHelp snapshot + on-demand fallback only)
     #[arg(long)]
@@ -105,21 +113,25 @@ fn main() -> Result<()> {
             include_exe: cli.match_exe,
             include_dir: cli.match_dir,
             include_tree: cli.match_tree,
+            exclude_pid: cli.exclude_pid,
             exclude_exe: cli.exclude_exe,
             exclude_dir: cli.exclude_dir,
             exclude_tree: cli.exclude_tree,
-            inherit_children: cli.inherit_children,
+            inherit_children: cli.inherit_children || !cli.no_inherit_children,
         }));
         let process_cache = Arc::new(ProcessCache::new());
-        match process_cache::hydrate_from_snapshot(&process_cache) {
-            Ok(n) => info!("L3 process cache hydrated with {n} running processes"),
+        match process_cache::hydrate_from_snapshot(&process_cache, &matcher) {
+            Ok(n) => info!("L3 process cache hydrated and precomputed for {n} running processes"),
             Err(err) => warn!("failed to hydrate initial process snapshot: {err:#}"),
         }
         let etw_monitor = if cli.no_etw {
             info!("L3 ETW real-time process cache disabled via --no-etw");
             None
         } else {
-            match process_cache::EtwProcessMonitor::start(Arc::clone(&process_cache)) {
+            match process_cache::EtwProcessMonitor::start(
+                Arc::clone(&process_cache),
+                Arc::clone(&matcher),
+            ) {
                 Ok(mon) => Some(mon),
                 Err(err) => {
                     warn!("ETW process monitor unavailable ({err:#}); falling back to on-demand queries");

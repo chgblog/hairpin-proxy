@@ -422,7 +422,7 @@ pub fn run_packet_loop(
         0.0
     };
     info!(
-        "packet loop stopped (L2: submitted={}, batches={}, avg_batch={avg_coalesce:.2}, tcp_snapshots={}, udp_snapshots={}, retries={}, pid_batch_hits={}, etw_cache_hits={}, fail_open_drops={}; L3: entries={}, etw_starts={}, etw_stops={})",
+        "packet loop stopped (L2: submitted={}, batches={}, avg_batch={avg_coalesce:.2}, tcp_snapshots={}, udp_snapshots={}, retries={}, pid_batch_hits={}, etw_cache_hits={}, fail_open_drops={}; L3: records={}, active_pids={}, precomputed={}, etw_starts={}, etw_stops={})",
         stats.submitted,
         stats.coalesced_batches,
         stats.tcp_snapshots,
@@ -432,6 +432,8 @@ pub fn run_packet_loop(
         stats.etw_cache_hits,
         stats.fail_open_drops,
         pstats.entries,
+        pstats.active_pids,
+        pstats.precomputed_decisions,
         pstats.etw_starts,
         pstats.etw_stops
     );

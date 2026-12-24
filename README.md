@@ -11,9 +11,13 @@
 - **WinpkFilter 批量收发与出站单向拦截**：仅开启 `MSTCP_FLAG_SENT_TUNNEL`（避免无关入站流量跨内核/用户态拷贝），使用 `read_packets_unsorted` / `send_packets_to_*_unsorted` 批量处理，并通过 RAII 守卫在退出或异常时恢复网卡模式。
 - **L2/L3 发夹 NAT 与全量软件校验和**：互换 MAC 与 IPv4、改写端口，按 IPv4 `Total Length` 截取并重算 IPv4 / TCP 校验和（兼容 Checksum Offload，拒绝分片包）。
 - **无锁热路径 L1 NAT 表（含 Bypass 负缓存）**：基于 `DashMap` + 原子时间戳，热路径仅持共享读锁；区分未 accept、活跃、关闭宽限期（Grace Period）与短 TTL Bypass 负缓存，避免尾部 `FIN-ACK` / `RST` 丢失、短时间端口复用错配以及未代理流重复穿透查表。
-- **L2 异步合并查表（Deferred + Coalesced Lookup）**：热路径遇到未知首包时通过线程本地 `PendingSlotPool` 零拷贝暂存（带 `generation` 防 ABA）并立即返回，绝不阻塞包循环；后台独立解析线程将并发涌入的多个请求合并为单次 `GetExtendedTcpTable` / `GetExtendedUdpTable` 快照拉取（复用 4 字节对齐缓冲区 + 批次内 PID 去重），写入 L1 后唤醒驱动线程批量回注，满载或超时自动 Fail-Open 放行。
-- **L3 ETW 实时进程元数据缓存**：启动时通过 `CreateToolhelp32Snapshot` 预热在运行进程快照，并订阅 `Microsoft-Windows-Kernel-Process` ETW 会话实时跟踪 `ProcessStart` / `ProcessStop`，结合 `(PID, CreateTime)` 防止 PID 复用错配，L2 命中缓存时零 `OpenProcess` 系统调用；定期 GC 清理已退出进程记录。
-- **完整路径 / 目录 / Glob / 进程树规则引擎**：支持精确完整路径（`--match-exe`）、目录前缀（`--match-dir` 或末尾 `\`）、`*`/`?` 通配符、可执行文件名精确匹配以及多级祖先进程树继承（`--match-tree` / `--inherit-children` / `--exclude-tree`），排除规则与自身 PID 防环路保持最高优先级。
+- **L2 异步合并查表（Deferred + Coalesced Lookup）**：热路径遇到未知首包时通过线程本地 `PendingSlotPool` 零拷贝暂存（带 `generation` 防 ABA）并立即返回，绝不阻塞包循环；后台独立解析线程将并发涌入的多个请求合并为单次 `GetExtendedTcpTable(TCP_TABLE_OWNER_MODULE_ALL)` / `GetExtendedUdpTable(UDP_TABLE_OWNER_MODULE)` 快照拉取（带 `liCreateTimestamp` 时间戳与 8 字节对齐复用缓冲区），命中 L3 缓存直接 O(1) 读取预计算规则并回注，满载或超时自动 Fail-Open 放行。
+- **L3 ETW 实时进程元数据缓存与启动预计算**：启动时通过 `CreateToolhelp32Snapshot` 按父先于子拓扑顺序预热并预计算运行中进程，订阅 `Microsoft-Windows-Kernel-Process` ETW 会话（基于 TDH 解析 `ProcessStart` / `ProcessStop` 及短命进程 `ImageName` 回退），主表 `ProcessMap` 以 **`(PID, ProcessCreationTime)`** 为复合主键，配合符号链接/Junction 展开与规范小写路径、连接时间戳消歧及 60s 退出宽限期 GC，彻底避免高频短命进程 PID 复用导致的规则错配；新进程启动即跑规则引擎并将预计算结果直接缓存在 `ProcessMap` 中。
+- **多优先级规则引擎**：
+  1. **强制排除名单（最高优先级）**：强制排除自身 PID、系统进程（0/4）、用户配置的本地代理客户端 PID（`--exclude-pid`）以及 `--exclude-exe` / `--exclude-dir` / `--exclude-tree`，防止代理死循环。
+  2. **精确绝对路径**：如 `D:\EnvA\python.exe` 与 `D:\EnvB\python.exe` 完全隔离（支持符号链接展开对齐）。
+  3. **目录前缀 / Glob 通配符**：支持 `--match-dir`、末尾 `\` 目录前缀以及路径感知 Glob（单段 `*`/`?` 不跨 `\`，跨目录 `**` 如 `D:\WorkTools\**`）。
+  4. **进程树继承**：父进程命中代理规则时，沿 `ParentPID` 链在 O(1) 预计算阶段自动继承给子进程（默认开启，可用 `--no-inherit-children` 关闭，或使用 `--match-tree` / `--exclude-tree` 精细控制）。
 - **Tokio 多端口分片透明代理**：在 `0.0.0.0` 上并行绑定多个本地监听端口，按 `AppPort % shards` 分流；支持 RFC 1928 上游 SOCKS5 握手（含全流程超时）或直连调试模式。
 
 ## 快速开始（Windows）
@@ -40,11 +44,14 @@
 # 1. 查看所有 TCP/IP 网卡索引
 .\target\release\hairpin-proxy.exe --list-adapters
 
-# 2. 拦截指定程序（如 curl.exe）并转发到本地 SOCKS5 代理（127.0.0.1:1080）
+# 2. 精确路径隔离 + Glob 递归匹配 + 排除本地代理客户端 PID，防止死循环
 .\target\release\hairpin-proxy.exe `
   --adapter 0 `
   --upstream 127.0.0.1:1080 `
-  --match-exe curl.exe
+  --match-exe "D:\EnvA\python.exe" `
+  --match-exe "D:\WorkTools\**" `
+  --exclude-pid 12345 `
+  --exclude-exe clash-verge.exe
 
 # 3. 按目录 + 进程树代理（IDE 及其所有子进程），并排除本地代理客户端防止回环
 .\target\release\hairpin-proxy.exe `
@@ -73,7 +80,7 @@ python scripts/stress_test.py --url http://<目标IP>:<端口>/ --concurrency 12
 - [x] WinpkFilter 批量收发循环、冲突检测与 RAII 恢复
 - [x] Tokio 多端口分片监听 + 上游 SOCKS5 TCP CONNECT
 - [x] L2 异步合并查表（Deferred + Coalesced `GetExtendedTcpTable` / `GetExtendedUdpTable`）
-- [x] L3 ETW (`Microsoft-Windows-Kernel-Process`) 进程元数据缓存与进程树继承
+- [x] L3 ETW (`Microsoft-Windows-Kernel-Process`) 进程元数据缓存（`(PID, CreateTime)` 主键、符号链接展开、启动预计算与进程树继承）
 - [ ] UDP 透明发夹重定向与 SOCKS5 `UDP ASSOCIATE`
 - [ ] WinpkFilter Fast I/O 共享内存通道 + 内核静态过滤表前置分流
 - [ ] Named Pipe 控制面与独立 GUI/CLI 前端

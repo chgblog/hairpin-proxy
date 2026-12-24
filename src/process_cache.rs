@@ -1,26 +1,38 @@
+use crate::process::{PrecomputedDecision, RuleMatcher};
 use dashmap::DashMap;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// Maximum ancestor hops walked during process-tree evaluation.
 pub const MAX_TREE_DEPTH: usize = 32;
 
-/// Normalized metadata for a running (or recently exited) process.
+/// Composite key `(PID, ProcessCreationTime)` preventing Windows PID reuse mismatches
+/// under high-frequency short-lived process workloads (e.g., scripted `curl.exe` loops).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ProcessKey {
+    pub pid: u32,
+    /// Windows FILETIME (100ns ticks since 1601-01-01), or 0 when unavailable.
+    pub create_time: u64,
+}
+
+/// Normalized metadata and precomputed routing decision for a running (or recently exited) process.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessInfo {
     pub pid: u32,
     pub ppid: u32,
     /// Windows FILETIME (100ns ticks since 1601-01-01), or 0 when unavailable.
-    /// Used alongside `pid` to prevent PID reuse mismatches in process-tree checks.
     pub create_time: u64,
-    /// Normalized full Win32 path (or executable name fallback when full path is inaccessible).
+    /// Normalized full Win32 path (symlink-expanded when accessible; basename fallback otherwise).
     pub image_path: String,
-    /// Pre-lowercased path with `/` normalized to `\`.
+    /// Pre-lowercased path with `/` normalized to `\` and `\\?\` stripped.
     pub image_path_lower: String,
     /// Pre-lowercased executable filename (basename after the last `\`).
     pub exe_name_lower: String,
-    /// Set when ETW `ProcessStop` is observed; kept briefly for parent-chain lookups before GC.
+    /// Precomputed rule engine outcome cached upon process start / hydration.
+    pub decision: Option<PrecomputedDecision>,
+    /// Set when ETW `ProcessStop` is observed; retained briefly for parent-chain & in-flight lookups before GC.
     pub exited_at: Option<Instant>,
 }
 
@@ -36,21 +48,64 @@ impl ProcessInfo {
             image_path: normalized,
             image_path_lower,
             exe_name_lower,
+            decision: None,
             exited_at: None,
+        }
+    }
+
+    /// Creates a `ProcessInfo` while attempting to resolve symlinks / junctions / `subst` drives.
+    pub fn new_canonical(pid: u32, ppid: u32, create_time: u64, image_path: String) -> Self {
+        let canonical = canonicalize_windows_path(&image_path);
+        Self::new(pid, ppid, create_time, canonical)
+    }
+
+    pub fn key(&self) -> ProcessKey {
+        ProcessKey {
+            pid: self.pid,
+            create_time: self.create_time,
         }
     }
 }
 
-/// Normalizes a Windows path: trims surrounding whitespace, strips extended-length `\\?\` prefix,
-/// and converts forward slashes `/` to backslashes `\`.
+/// Normalizes a Windows path: trims surrounding whitespace, converts `/` to `\`,
+/// and strips extended-length `\\?\UNC\` / `\\?\` prefixes.
 pub fn normalize_windows_path(raw: &str) -> String {
     let trimmed = raw.trim();
     let replaced = trimmed.replace('/', "\\");
-    if let Some(stripped) = replaced.strip_prefix(r"\\?\") {
+    if replaced.len() >= 8 && replaced[..8].eq_ignore_ascii_case(r"\\?\unc\") {
+        format!(r"\\{}", &replaced[8..])
+    } else if let Some(stripped) = replaced.strip_prefix(r"\\?\") {
         stripped.to_owned()
     } else {
         replaced
     }
+}
+
+/// Expands symlinks, NTFS directory junctions, and `subst` virtual drives when the path
+/// exists on disk, then normalizes it (strips `\\?\` and unifies separators to `\`).
+/// Falls back cleanly to [`normalize_windows_path`] when the target is inaccessible or nonexistent.
+pub fn canonicalize_windows_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if looks_like_filesystem_path(trimmed) {
+        if let Ok(resolved) = std::fs::canonicalize(Path::new(trimmed)) {
+            return normalize_windows_path(&resolved.to_string_lossy());
+        }
+        let normalized = normalize_windows_path(trimmed);
+        if normalized != trimmed {
+            if let Ok(resolved) = std::fs::canonicalize(Path::new(&normalized)) {
+                return normalize_windows_path(&resolved.to_string_lossy());
+            }
+        }
+        return normalized;
+    }
+    normalize_windows_path(trimmed)
+}
+
+fn looks_like_filesystem_path(s: &str) -> bool {
+    s.contains('\\') || s.contains('/') || s.contains(':')
 }
 
 /// Extracts the basename (after the last `\`) from an already-normalized path.
@@ -64,20 +119,30 @@ pub fn extract_exe_name(normalized_path: &str) -> &str {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ProcessCacheStats {
     pub entries: usize,
+    pub active_pids: usize,
     pub etw_starts: u64,
     pub etw_stops: u64,
     pub cache_hits: u64,
     pub cache_misses: u64,
+    pub precomputed_decisions: u64,
 }
 
-/// L3 process metadata cache hydrated by an initial ToolHelp snapshot and kept fresh
-/// in real time by ETW (`Microsoft-Windows-Kernel-Process`).
+/// L3 real-time process metadata and precomputed rule-decision cache.
+///
+/// Keyed by `(PID, ProcessCreationTime)` (`ProcessKey`) so short-lived process PID reuse
+/// never overwrites an exited parent record or misattributes in-flight connections.
 pub struct ProcessCache {
-    entries: DashMap<u32, ProcessInfo>,
+    /// Primary `ProcessMap` keyed by `(PID, ProcessCreationTime)`.
+    records: DashMap<ProcessKey, ProcessInfo>,
+    /// Fast secondary index: `PID -> active ProcessCreationTime`.
+    active_pid: DashMap<u32, u64>,
+    /// Secondary history index: `PID -> sorted list of known ProcessCreationTime`s.
+    pid_history: DashMap<u32, Vec<u64>>,
     etw_starts: AtomicU64,
     etw_stops: AtomicU64,
     cache_hits: AtomicU64,
     cache_misses: AtomicU64,
+    precomputed_decisions: AtomicU64,
 }
 
 impl Default for ProcessCache {
@@ -89,88 +154,341 @@ impl Default for ProcessCache {
 impl ProcessCache {
     pub fn new() -> Self {
         Self {
-            entries: DashMap::new(),
+            records: DashMap::new(),
+            active_pid: DashMap::new(),
+            pid_history: DashMap::new(),
             etw_starts: AtomicU64::new(0),
             etw_stops: AtomicU64::new(0),
             cache_hits: AtomicU64::new(0),
             cache_misses: AtomicU64::new(0),
+            precomputed_decisions: AtomicU64::new(0),
         }
     }
 
+    /// Inserts or updates a process record keyed by `(pid, create_time)` without precomputing rules.
     pub fn upsert(&self, info: ProcessInfo) {
-        if let Some(existing) = self.entries.get(&info.pid) {
-            // Avoid overwriting a newer active process incarnation with an older out-of-order event.
-            if existing.exited_at.is_none()
-                && existing.create_time != 0
-                && info.create_time != 0
-                && info.create_time < existing.create_time
-            {
+        let key = info.key();
+        let pid = info.pid;
+        let create_time = info.create_time;
+        let is_active = info.exited_at.is_none();
+
+        // Preserve any already-recorded exited_at / decision if an older out-of-order refresh arrives.
+        if let Some(existing) = self.records.get(&key) {
+            if existing.exited_at.is_some() && is_active {
                 return;
             }
         }
-        self.entries.insert(info.pid, info);
+        self.records.insert(key, info);
+
+        {
+            let mut times = self.pid_history.entry(pid).or_default();
+            if let Err(pos) = times.binary_search(&create_time) {
+                times.insert(pos, create_time);
+            }
+        }
+
+        if is_active {
+            match self.active_pid.get(&pid).map(|v| *v) {
+                Some(existing_ct)
+                    if existing_ct != 0 && create_time != 0 && create_time < existing_ct => {}
+                _ => {
+                    self.active_pid.insert(pid, create_time);
+                }
+            }
+        }
     }
 
+    /// Inserts `info` into `ProcessMap` and immediately precomputes its rule decision
+    /// (including O(1) parent inheritance via `(ppid, parent_create_time)`).
+    pub fn upsert_and_precompute(
+        &self,
+        mut info: ProcessInfo,
+        matcher: &RuleMatcher,
+    ) -> PrecomputedDecision {
+        let parent_decision = self.resolve_parent_decision(info.ppid, info.create_time, matcher);
+        let decision = matcher.evaluate_with_parent(&info, parent_decision);
+        info.decision = Some(decision);
+        self.precomputed_decisions.fetch_add(1, Ordering::Relaxed);
+        self.upsert(info);
+        decision
+    }
+
+    /// Records an ETW `ProcessStart` event without rule precomputation.
     pub fn record_etw_start(&self, info: ProcessInfo) {
         self.etw_starts.fetch_add(1, Ordering::Relaxed);
         self.upsert(info);
     }
 
-    /// Marks `pid` as exited unless the cached record belongs to a newer process incarnation.
+    /// Records an ETW `ProcessStart` event and immediately precomputes & caches its rule decision.
+    pub fn record_etw_start_precompute(
+        &self,
+        info: ProcessInfo,
+        matcher: &RuleMatcher,
+    ) -> PrecomputedDecision {
+        self.etw_starts.fetch_add(1, Ordering::Relaxed);
+        self.upsert_and_precompute(info, matcher)
+    }
+
+    /// Computes and caches the rule decision for an existing record (e.g. if it was inserted
+    /// before rules were attached), resolving missing ancestor decisions lazily if needed.
+    pub fn precompute_for_key(
+        &self,
+        key: ProcessKey,
+        matcher: &RuleMatcher,
+    ) -> Option<PrecomputedDecision> {
+        let info = self.records.get(&key).map(|e| e.clone())?;
+        if let Some(dec) = info.decision {
+            return Some(dec);
+        }
+        let parent_decision = self.resolve_parent_decision(info.ppid, info.create_time, matcher);
+        let decision = matcher.evaluate_with_parent(&info, parent_decision);
+        if let Some(mut entry) = self.records.get_mut(&key) {
+            entry.decision = Some(decision);
+        }
+        self.precomputed_decisions.fetch_add(1, Ordering::Relaxed);
+        Some(decision)
+    }
+
+    /// Recomputes precomputed decisions for every cached process in parent-before-child order.
+    pub fn recompute_all(&self, matcher: &RuleMatcher) {
+        let mut all: Vec<ProcessInfo> = self.records.iter().map(|e| e.value().clone()).collect();
+        sort_processes_parent_first(&mut all);
+
+        // Clear stale decisions first so parents always supply fresh propagation flags.
+        for mut entry in self.records.iter_mut() {
+            entry.decision = None;
+        }
+        for info in all {
+            let key = info.key();
+            let parent_decision =
+                self.resolve_parent_decision(info.ppid, info.create_time, matcher);
+            let decision = matcher.evaluate_with_parent(&info, parent_decision);
+            if let Some(mut entry) = self.records.get_mut(&key) {
+                entry.decision = Some(decision);
+            }
+            self.precomputed_decisions.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Marks the exact `(pid, create_time)` incarnation as exited.
+    /// Delayed `ProcessStop` events for an older incarnation never disturb a reused PID's active entry.
     pub fn mark_exited(&self, pid: u32, create_time: u64) {
         self.etw_stops.fetch_add(1, Ordering::Relaxed);
-        if let Some(mut entry) = self.entries.get_mut(&pid) {
-            if entry.create_time != 0 && create_time != 0 && entry.create_time != create_time {
-                // Delayed ProcessStop for an older incarnation after PID reuse; ignore.
-                return;
+
+        let target_ct = if create_time != 0 {
+            create_time
+        } else {
+            match self.active_pid.get(&pid).map(|v| *v) {
+                Some(ct) => ct,
+                None => return,
             }
+        };
+
+        let key = ProcessKey {
+            pid,
+            create_time: target_ct,
+        };
+        let mut marked = false;
+        if let Some(mut entry) = self.records.get_mut(&key) {
             if entry.exited_at.is_none() {
                 entry.exited_at = Some(Instant::now());
+            }
+            marked = true;
+        } else if create_time != 0 {
+            // If the entry was hydrated with `create_time == 0` (fallback path), mark that incarnation.
+            let zero_key = ProcessKey {
+                pid,
+                create_time: 0,
+            };
+            if let Some(mut entry) = self.records.get_mut(&zero_key) {
+                if entry.exited_at.is_none() {
+                    entry.exited_at = Some(Instant::now());
+                }
+                marked = true;
+            }
+        }
+
+        if marked {
+            let remove_active = self
+                .active_pid
+                .get(&pid)
+                .map(|ct| *ct == target_ct || (*ct == 0 && create_time != 0))
+                .unwrap_or(false);
+            if remove_active {
+                self.active_pid.remove(&pid);
             }
         }
     }
 
-    /// Returns metadata for an active (non-exited) process, updating hit/miss counters.
+    /// Direct O(1) lookup by exact `(PID, ProcessCreationTime)` key.
+    pub fn get_by_key(&self, key: ProcessKey) -> Option<ProcessInfo> {
+        self.records.get(&key).map(|e| e.clone())
+    }
+
+    /// Returns metadata for the currently active (non-exited) incarnation of `pid`.
     pub fn get_active(&self, pid: u32) -> Option<ProcessInfo> {
-        if let Some(entry) = self.entries.get(&pid) {
-            if entry.exited_at.is_none() {
-                self.cache_hits.fetch_add(1, Ordering::Relaxed);
-                return Some(entry.clone());
+        if let Some(ct) = self.active_pid.get(&pid).map(|v| *v) {
+            let key = ProcessKey {
+                pid,
+                create_time: ct,
+            };
+            if let Some(entry) = self.records.get(&key) {
+                if entry.exited_at.is_none() {
+                    self.cache_hits.fetch_add(1, Ordering::Relaxed);
+                    return Some(entry.clone());
+                }
             }
         }
         self.cache_misses.fetch_add(1, Ordering::Relaxed);
         None
     }
 
-    /// Returns metadata regardless of exited status (used for walking ancestor chains
-    /// when a short-lived launcher parent has already exited).
-    pub fn get_any(&self, pid: u32) -> Option<ProcessInfo> {
-        self.entries.get(&pid).map(|e| e.clone())
+    /// Time-aware lookup for an L2 socket owner `(pid, conn_create_time)`.
+    ///
+    /// - Fast path: if the active incarnation started at or before `conn_create_time` (or
+    ///   `conn_create_time == 0`), returns it in O(1).
+    /// - PID-reuse / short-lived exit path: if `pid` has already exited or been reused by a
+    ///   newer process (`active.create_time > conn_create_time`), selects the cached incarnation
+    ///   with the latest `proc.create_time <= conn_create_time` from `(PID, CreateTime)` history.
+    pub fn get_for_connection(&self, pid: u32, conn_create_time: u64) -> Option<ProcessInfo> {
+        if conn_create_time == 0 {
+            return self.get_active(pid);
+        }
+
+        if let Some(active_ct) = self.active_pid.get(&pid).map(|v| *v) {
+            if active_ct == 0 || active_ct <= conn_create_time {
+                let key = ProcessKey {
+                    pid,
+                    create_time: active_ct,
+                };
+                if let Some(entry) = self.records.get(&key) {
+                    if entry.exited_at.is_none() {
+                        self.cache_hits.fetch_add(1, Ordering::Relaxed);
+                        return Some(entry.clone());
+                    }
+                }
+            }
+        }
+
+        if let Some(matched) = self.find_latest_not_after(pid, conn_create_time) {
+            self.cache_hits.fetch_add(1, Ordering::Relaxed);
+            return Some(matched);
+        }
+
+        self.cache_misses.fetch_add(1, Ordering::Relaxed);
+        None
     }
 
-    /// Walks `[self, parent, grandparent, ...]` starting from `start_info`, guarding against
-    /// cycles, excessive depth, and PID reuse (`parent.create_time > child.create_time`).
-    pub fn collect_lineage_from(&self, start_info: ProcessInfo, max_depth: usize) -> Vec<ProcessInfo> {
+    /// Returns metadata for the latest known incarnation of `pid` regardless of exit status.
+    pub fn get_any(&self, pid: u32) -> Option<ProcessInfo> {
+        if let Some(ct) = self.active_pid.get(&pid).map(|v| *v) {
+            if let Some(entry) = self.records.get(&ProcessKey {
+                pid,
+                create_time: ct,
+            }) {
+                return Some(entry.clone());
+            }
+        }
+        let latest_ct = self
+            .pid_history
+            .get(&pid)
+            .and_then(|times| times.last().copied())?;
+        self.records
+            .get(&ProcessKey {
+                pid,
+                create_time: latest_ct,
+            })
+            .map(|e| e.clone())
+    }
+
+    /// Finds the exact `(ppid, parent_create_time)` parent incarnation that could have spawned
+    /// a child created at `child_create_time` (guarding against PID reuse of `ppid`).
+    pub fn find_parent_for(&self, ppid: u32, child_create_time: u64) -> Option<ProcessInfo> {
+        if ppid == 0 {
+            return None;
+        }
+        if child_create_time == 0 {
+            return self.get_any(ppid);
+        }
+        self.find_latest_not_after(ppid, child_create_time)
+    }
+
+    fn find_latest_not_after(&self, pid: u32, max_create_time: u64) -> Option<ProcessInfo> {
+        let candidate_cts: Vec<u64> = self
+            .pid_history
+            .get(&pid)
+            .map(|times| times.clone())
+            .unwrap_or_default();
+        // `pid_history` is kept sorted ascending; scan from newest to oldest.
+        for ct in candidate_cts.into_iter().rev() {
+            if ct == 0 || ct <= max_create_time {
+                if let Some(entry) = self.records.get(&ProcessKey {
+                    pid,
+                    create_time: ct,
+                }) {
+                    return Some(entry.clone());
+                }
+            }
+        }
+        None
+    }
+
+    fn resolve_parent_decision(
+        &self,
+        ppid: u32,
+        child_create_time: u64,
+        matcher: &RuleMatcher,
+    ) -> Option<PrecomputedDecision> {
+        let mut parent = self.find_parent_for(ppid, child_create_time)?;
+        if let Some(dec) = parent.decision {
+            return Some(dec);
+        }
+        // Parent was inserted without precomputation: walk up to `MAX_TREE_DEPTH` once and cache.
+        let lineage = self.collect_lineage_from(parent.clone(), MAX_TREE_DEPTH);
+        let mut upstream: Option<PrecomputedDecision> = None;
+        for ancestor in lineage.into_iter().rev() {
+            let dec = match ancestor.decision {
+                Some(existing) => existing,
+                None => {
+                    let computed = matcher.evaluate_with_parent(&ancestor, upstream);
+                    if let Some(mut entry) = self.records.get_mut(&ancestor.key()) {
+                        entry.decision = Some(computed);
+                    }
+                    self.precomputed_decisions.fetch_add(1, Ordering::Relaxed);
+                    computed
+                }
+            };
+            upstream = Some(dec);
+            if ancestor.key() == parent.key() {
+                parent.decision = Some(dec);
+            }
+        }
+        parent.decision
+    }
+
+    /// Walks `[self, parent, grandparent, ...]` starting from `start_info`, using `(PID, CreateTime)`
+    /// matching so reused parent PIDs never corrupt the ancestor chain.
+    pub fn collect_lineage_from(
+        &self,
+        start_info: ProcessInfo,
+        max_depth: usize,
+    ) -> Vec<ProcessInfo> {
         let limit = max_depth.max(1);
         let mut chain = Vec::with_capacity(limit.min(8));
         let mut seen = HashSet::with_capacity(limit.min(8));
-        seen.insert(start_info.pid);
+        seen.insert(start_info.key());
         chain.push(start_info);
 
         while chain.len() < limit {
             let child = chain.last().unwrap();
             let ppid = child.ppid;
-            if ppid == 0 || ppid == child.pid || !seen.insert(ppid) {
+            if ppid == 0 || ppid == child.pid {
                 break;
             }
-            let Some(parent) = self.get_any(ppid) else {
+            let Some(parent) = self.find_parent_for(ppid, child.create_time) else {
                 break;
             };
-            // PID reuse check: a genuine parent cannot have been created after its child.
-            if parent.create_time != 0
-                && child.create_time != 0
-                && parent.create_time > child.create_time
-            {
+            if !seen.insert(parent.key()) {
                 break;
             }
             chain.push(parent);
@@ -179,39 +497,118 @@ impl ProcessCache {
         chain
     }
 
-    /// Reclaims exited process records older than `grace` to keep cache memory bounded.
+    /// Reclaims exited `(PID, CreateTime)` records older than `grace` and prunes secondary indices.
     pub fn gc_exited(&self, grace: Duration) -> usize {
         let now = Instant::now();
-        let before = self.entries.len();
-        self.entries.retain(|_, info| match info.exited_at {
-            Some(exited_at) => now.saturating_duration_since(exited_at) < grace,
-            None => true,
+        let mut removed_keys = Vec::new();
+        self.records.retain(|key, info| match info.exited_at {
+            Some(exited_at) if now.saturating_duration_since(exited_at) >= grace => {
+                removed_keys.push(*key);
+                false
+            }
+            _ => true,
         });
-        before.saturating_sub(self.entries.len())
+
+        for key in &removed_keys {
+            let mut empty_history = false;
+            if let Some(mut times) = self.pid_history.get_mut(&key.pid) {
+                times.retain(|&ct| ct != key.create_time);
+                empty_history = times.is_empty();
+            }
+            if empty_history {
+                self.pid_history.remove(&key.pid);
+            }
+            let stale_active = self
+                .active_pid
+                .get(&key.pid)
+                .map(|ct| *ct == key.create_time)
+                .unwrap_or(false);
+            if stale_active {
+                self.active_pid.remove(&key.pid);
+            }
+        }
+
+        removed_keys.len()
     }
 
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.records.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.records.is_empty()
     }
 
     pub fn stats(&self) -> ProcessCacheStats {
         ProcessCacheStats {
-            entries: self.entries.len(),
+            entries: self.records.len(),
+            active_pids: self.active_pid.len(),
             etw_starts: self.etw_starts.load(Ordering::Relaxed),
             etw_stops: self.etw_stops.load(Ordering::Relaxed),
             cache_hits: self.cache_hits.load(Ordering::Relaxed),
             cache_misses: self.cache_misses.load(Ordering::Relaxed),
+            precomputed_decisions: self.precomputed_decisions.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Orders processes so parents are evaluated before children (important during startup hydration).
+pub(crate) fn sort_processes_parent_first(items: &mut Vec<ProcessInfo>) {
+    // Primary sort by creation time handles almost all parent-before-child ordering cleanly.
+    items.sort_by_key(|p| (p.create_time, p.pid));
+
+    // Secondary topological pass for entries where `create_time == 0` (e.g. protected system processes).
+    let index_by_pid: HashMap<u32, usize> = items
+        .iter()
+        .enumerate()
+        .map(|(idx, p)| (p.pid, idx))
+        .collect();
+    let mut visited = vec![0u8; items.len()]; // 0 = unvisited, 1 = visiting, 2 = done
+    let mut order = Vec::with_capacity(items.len());
+
+    fn dfs(
+        idx: usize,
+        items: &[ProcessInfo],
+        index_by_pid: &HashMap<u32, usize>,
+        visited: &mut [u8],
+        order: &mut Vec<usize>,
+    ) {
+        if visited[idx] != 0 {
+            return;
+        }
+        visited[idx] = 1;
+        let ppid = items[idx].ppid;
+        if ppid != 0 && ppid != items[idx].pid {
+            if let Some(&p_idx) = index_by_pid.get(&ppid) {
+                let p_ct = items[p_idx].create_time;
+                let c_ct = items[idx].create_time;
+                if p_ct == 0 || c_ct == 0 || p_ct <= c_ct {
+                    dfs(p_idx, items, index_by_pid, visited, order);
+                }
+            }
+        }
+        visited[idx] = 2;
+        order.push(idx);
+    }
+
+    for i in 0..items.len() {
+        dfs(i, items, &index_by_pid, &mut visited, &mut order);
+    }
+
+    let mut slots: Vec<Option<ProcessInfo>> = items.drain(..).map(Some).collect();
+    for idx in order {
+        if let Some(p) = slots[idx].take() {
+            items.push(p);
         }
     }
 }
 
 #[cfg(windows)]
 mod win_etw {
-    use super::{ProcessCache, ProcessInfo};
+    use super::{
+        canonicalize_windows_path, sort_processes_parent_first, ProcessCache, ProcessInfo,
+    };
+    use crate::process::RuleMatcher;
     use anyhow::{anyhow, Context, Result};
     use std::ffi::c_void;
     use std::mem::size_of;
@@ -220,14 +617,16 @@ mod win_etw {
     use tracing::{debug, info, warn};
     use windows::core::{GUID, PCWSTR, PWSTR};
     use windows::Win32::Foundation::{
-        CloseHandle, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, FILETIME, HANDLE,
+        CloseHandle, ERROR_ALREADY_EXISTS, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, FILETIME,
+        HANDLE,
     };
     use windows::Win32::System::Diagnostics::Etw::{
         CloseTrace, ControlTraceW, EnableTraceEx2, OpenTraceW, ProcessTrace, StartTraceW,
-        CONTROLTRACE_HANDLE, EVENT_CONTROL_CODE_ENABLE_PROVIDER, EVENT_RECORD,
-        EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_LOGFILEW, EVENT_TRACE_PROPERTIES,
-        EVENT_TRACE_REAL_TIME_MODE, PROCESSTRACE_HANDLE, PROCESS_TRACE_MODE_EVENT_RECORD,
-        PROCESS_TRACE_MODE_REAL_TIME, TRACE_LEVEL_INFORMATION, WNODE_FLAG_TRACED_GUID,
+        TdhGetProperty, TdhGetPropertySize, CONTROLTRACE_HANDLE,
+        EVENT_CONTROL_CODE_ENABLE_PROVIDER, EVENT_RECORD, EVENT_TRACE_CONTROL_STOP,
+        EVENT_TRACE_LOGFILEW, EVENT_TRACE_PROPERTIES, EVENT_TRACE_REAL_TIME_MODE,
+        PROCESSTRACE_HANDLE, PROCESS_TRACE_MODE_EVENT_RECORD, PROCESS_TRACE_MODE_REAL_TIME,
+        PROPERTY_DATA_DESCRIPTOR, TRACE_LEVEL_INFORMATION, WNODE_FLAG_TRACED_GUID,
     };
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
@@ -246,6 +645,37 @@ mod win_etw {
     const EVENT_ID_PROCESS_START: u16 = 1;
     const EVENT_ID_PROCESS_STOP: u16 = 2;
     const SESSION_NAME: &str = "hairpin-proxy-etw-process";
+    const MAX_WIN32_PATH_CHARS: usize = 32_768;
+
+    #[repr(C)]
+    struct ProcessBasicInformation {
+        exit_status: i32,
+        peb_base_address: *mut c_void,
+        affinity_mask: usize,
+        base_priority: i32,
+        unique_process_id: usize,
+        inherited_from_unique_process_id: usize,
+    }
+
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn NtQueryInformationProcess(
+            process_handle: *mut c_void,
+            process_information_class: u32,
+            process_information: *mut c_void,
+            process_information_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn QueryDosDeviceW(
+            device_name: *const u16,
+            target_path: *mut u16,
+            max_chars: u32,
+        ) -> u32;
+    }
 
     struct HandleGuard(HANDLE);
 
@@ -257,30 +687,74 @@ mod win_etw {
         }
     }
 
+    struct EtwContext {
+        cache: Arc<ProcessCache>,
+        matcher: Arc<RuleMatcher>,
+    }
+
     fn filetime_to_u64(ft: FILETIME) -> u64 {
         ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
     }
 
-    /// Queries full Win32 image path and creation FILETIME for `pid`.
-    pub fn query_process_image_path_and_time(pid: u32) -> Option<(String, u64)> {
+    fn query_full_image_name(handle: HANDLE) -> Option<String> {
+        let mut cap = 512usize;
+        loop {
+            let mut buf = vec![0u16; cap];
+            let mut len = buf.len() as u32;
+            let res = unsafe {
+                QueryFullProcessImageNameW(
+                    handle,
+                    PROCESS_NAME_WIN32,
+                    PWSTR(buf.as_mut_ptr()),
+                    &mut len,
+                )
+            };
+            match res {
+                Ok(()) => return Some(String::from_utf16_lossy(&buf[..len as usize])),
+                Err(err) if err.code() == ERROR_INSUFFICIENT_BUFFER.to_hresult() => {
+                    if cap >= MAX_WIN32_PATH_CHARS {
+                        return None;
+                    }
+                    cap = (cap * 2).min(MAX_WIN32_PATH_CHARS);
+                }
+                Err(_) => return None,
+            }
+        }
+    }
+
+    fn query_parent_pid(handle: HANDLE) -> u32 {
+        let mut pbi = ProcessBasicInformation {
+            exit_status: 0,
+            peb_base_address: core::ptr::null_mut(),
+            affinity_mask: 0,
+            base_priority: 0,
+            unique_process_id: 0,
+            inherited_from_unique_process_id: 0,
+        };
+        let mut ret_len: u32 = 0;
+        let status = unsafe {
+            NtQueryInformationProcess(
+                handle.0,
+                0, // ProcessBasicInformation
+                (&mut pbi as *mut ProcessBasicInformation).cast::<c_void>(),
+                size_of::<ProcessBasicInformation>() as u32,
+                &mut ret_len,
+            )
+        };
+        if status >= 0 {
+            pbi.inherited_from_unique_process_id as u32
+        } else {
+            0
+        }
+    }
+
+    /// Queries symlink-expanded full Win32 image path, creation FILETIME, and ParentPID for `pid`.
+    pub fn query_process_metadata(pid: u32) -> Option<(String, u64, u32)> {
         let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()? };
         let _guard = HandleGuard(handle);
 
-        let mut buf = vec![0u16; 1024];
-        let mut len = buf.len() as u32;
-        let path_ok = unsafe {
-            QueryFullProcessImageNameW(
-                handle,
-                PROCESS_NAME_WIN32,
-                PWSTR(buf.as_mut_ptr()),
-                &mut len,
-            )
-            .is_ok()
-        };
-        if !path_ok {
-            return None;
-        }
-        let path = String::from_utf16_lossy(&buf[..len as usize]);
+        let raw_path = query_full_image_name(handle)?;
+        let canonical_path = canonicalize_windows_path(&raw_path);
 
         let mut create_ft = FILETIME::default();
         let mut exit_ft = FILETIME::default();
@@ -302,11 +776,54 @@ mod win_etw {
             }
         };
 
-        Some((path, create_time))
+        let ppid = query_parent_pid(handle);
+        Some((canonical_path, create_time, ppid))
     }
 
-    /// Populates `cache` with all currently running processes via `CreateToolhelp32Snapshot`.
-    pub fn hydrate_from_snapshot(cache: &ProcessCache) -> Result<usize> {
+    /// Queries symlink-expanded full Win32 image path and creation FILETIME for `pid`.
+    pub fn query_process_image_path_and_time(pid: u32) -> Option<(String, u64)> {
+        query_process_metadata(pid).map(|(path, ct, _)| (path, ct))
+    }
+
+    /// Converts an NT device path (e.g. `\Device\HarddiskVolume3\Windows\System32\curl.exe`)
+    /// from ETW `ImageName` fallback into a Win32 drive path (`C:\Windows\System32\curl.exe`).
+    fn nt_device_path_to_dos_path(nt_path: &str) -> String {
+        if !nt_path.starts_with('\\') || nt_path.starts_with(r"\\") {
+            return nt_path.to_owned();
+        }
+        let mut target_buf = [0u16; 512];
+        for letter in b'A'..=b'Z' {
+            let dos_wide = [letter as u16, b':' as u16, 0u16];
+            let len = unsafe {
+                QueryDosDeviceW(
+                    dos_wide.as_ptr(),
+                    target_buf.as_mut_ptr(),
+                    target_buf.len() as u32,
+                )
+            };
+            if len == 0 {
+                continue;
+            }
+            let nul = target_buf[..len as usize]
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(len as usize);
+            let dev = String::from_utf16_lossy(&target_buf[..nul]);
+            if dev.is_empty() || nt_path.len() < dev.len() {
+                continue;
+            }
+            let boundary_ok = nt_path.len() == dev.len()
+                || nt_path.as_bytes().get(dev.len()) == Some(&b'\\');
+            if boundary_ok && nt_path[..dev.len()].eq_ignore_ascii_case(&dev) {
+                return format!("{}:{}", letter as char, &nt_path[dev.len()..]);
+            }
+        }
+        nt_path.to_owned()
+    }
+
+    /// Populates `cache` with all currently running processes via `CreateToolhelp32Snapshot`,
+    /// ordered parent-before-child, and precomputes rule decisions for each process.
+    pub fn hydrate_from_snapshot(cache: &ProcessCache, matcher: &RuleMatcher) -> Result<usize> {
         let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }
             .context("CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS) failed")?;
         let _guard = HandleGuard(snap);
@@ -316,34 +833,135 @@ mod win_etw {
             ..Default::default()
         };
 
-        let mut count = 0usize;
+        let mut hydrated = Vec::new();
         if unsafe { Process32FirstW(snap, &mut entry) }.is_ok() {
             loop {
                 let pid = entry.th32ProcessID;
-                let ppid = entry.th32ParentProcessID;
+                let snap_ppid = entry.th32ParentProcessID;
                 if pid != 0 {
-                    let (image_path, create_time) = query_process_image_path_and_time(pid)
+                    let (image_path, create_time, ppid) = query_process_metadata(pid)
+                        .map(|(path, ct, queried_ppid)| {
+                            let effective_ppid = if snap_ppid != 0 {
+                                snap_ppid
+                            } else {
+                                queried_ppid
+                            };
+                            (path, ct, effective_ppid)
+                        })
                         .unwrap_or_else(|| {
                             let nul = entry
                                 .szExeFile
                                 .iter()
                                 .position(|&c| c == 0)
                                 .unwrap_or(entry.szExeFile.len());
-                            (String::from_utf16_lossy(&entry.szExeFile[..nul]), 0)
+                            (
+                                String::from_utf16_lossy(&entry.szExeFile[..nul]),
+                                0,
+                                snap_ppid,
+                            )
                         });
-                    cache.upsert(ProcessInfo::new(pid, ppid, create_time, image_path));
-                    count += 1;
+                    hydrated.push(ProcessInfo::new(pid, ppid, create_time, image_path));
                 }
                 if unsafe { Process32NextW(snap, &mut entry) }.is_err() {
                     break;
                 }
             }
         }
+
+        sort_processes_parent_first(&mut hydrated);
+        let count = hydrated.len();
+        for info in hydrated {
+            cache.upsert_and_precompute(info, matcher);
+        }
         Ok(count)
     }
 
     fn encode_wide_nul(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    const PROP_PROCESS_ID: &[u16] = &[
+        b'P' as u16, b'r' as u16, b'o' as u16, b'c' as u16, b'e' as u16, b's' as u16,
+        b's' as u16, b'I' as u16, b'D' as u16, 0,
+    ];
+    const PROP_CREATE_TIME: &[u16] = &[
+        b'C' as u16, b'r' as u16, b'e' as u16, b'a' as u16, b't' as u16, b'e' as u16,
+        b'T' as u16, b'i' as u16, b'm' as u16, b'e' as u16, 0,
+    ];
+    const PROP_PARENT_PROCESS_ID: &[u16] = &[
+        b'P' as u16, b'a' as u16, b'r' as u16, b'e' as u16, b'n' as u16, b't' as u16,
+        b'P' as u16, b'r' as u16, b'o' as u16, b'c' as u16, b'e' as u16, b's' as u16,
+        b's' as u16, b'I' as u16, b'D' as u16, 0,
+    ];
+    const PROP_IMAGE_NAME: &[u16] = &[
+        b'I' as u16, b'm' as u16, b'a' as u16, b'g' as u16, b'e' as u16, b'N' as u16,
+        b'a' as u16, b'm' as u16, b'e' as u16, 0,
+    ];
+
+    fn tdh_read_u32(record: *const EVENT_RECORD, prop_wide: &[u16]) -> Option<u32> {
+        let desc = [PROPERTY_DATA_DESCRIPTOR {
+            PropertyName: prop_wide.as_ptr() as u64,
+            ArrayIndex: u32::MAX,
+            Reserved: 0,
+        }];
+        let mut buf = [0u8; 4];
+        let status = unsafe { TdhGetProperty(record, None, &desc, &mut buf) };
+        if status == ERROR_SUCCESS.0 {
+            Some(u32::from_le_bytes(buf))
+        } else {
+            None
+        }
+    }
+
+    fn tdh_read_u64(record: *const EVENT_RECORD, prop_wide: &[u16]) -> Option<u64> {
+        let desc = [PROPERTY_DATA_DESCRIPTOR {
+            PropertyName: prop_wide.as_ptr() as u64,
+            ArrayIndex: u32::MAX,
+            Reserved: 0,
+        }];
+        let mut buf = [0u8; 8];
+        let status = unsafe { TdhGetProperty(record, None, &desc, &mut buf) };
+        if status == ERROR_SUCCESS.0 {
+            Some(u64::from_le_bytes(buf))
+        } else {
+            None
+        }
+    }
+
+    fn tdh_read_string(record: *const EVENT_RECORD, prop_wide: &[u16]) -> Option<String> {
+        let desc = [PROPERTY_DATA_DESCRIPTOR {
+            PropertyName: prop_wide.as_ptr() as u64,
+            ArrayIndex: u32::MAX,
+            Reserved: 0,
+        }];
+        let mut size: u32 = 0;
+        let status = unsafe { TdhGetPropertySize(record, None, &desc, &mut size) };
+        if status != ERROR_SUCCESS.0 || size == 0 || size > 65_536 {
+            return None;
+        }
+        let mut buf = vec![0u8; size as usize];
+        let status = unsafe { TdhGetProperty(record, None, &desc, &mut buf) };
+        if status != ERROR_SUCCESS.0 {
+            return None;
+        }
+        // `ProcessStart.ImageName` is UTF-16LE (`win:UnicodeString`); handle ANSI fallback if odd.
+        if buf.len() >= 2 && buf.len() % 2 == 0 {
+            let units: Vec<u16> = buf
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .take_while(|&u| u != 0)
+                .collect();
+            if !units.is_empty() {
+                return Some(String::from_utf16_lossy(&units));
+            }
+        }
+        let nul = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        let s = String::from_utf8_lossy(&buf[..nul]).into_owned();
+        if s.is_empty() {
+            None
+        } else {
+            Some(s)
+        }
     }
 
     fn alloc_trace_properties(session_wide: &[u16]) -> Vec<u64> {
@@ -381,7 +999,7 @@ mod win_etw {
         if rec.UserContext.is_null() {
             return;
         }
-        let cache = unsafe { &*(rec.UserContext as *const ProcessCache) };
+        let ctx = unsafe { &*(rec.UserContext as *const EtwContext) };
         let event_id = rec.EventHeader.EventDescriptor.Id;
         let data = if rec.UserData.is_null() || rec.UserDataLength == 0 {
             &[][..]
@@ -392,32 +1010,82 @@ mod win_etw {
         };
 
         match event_id {
-            EVENT_ID_PROCESS_START if data.len() >= 16 => {
-                let pid = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                let etw_create_time = u64::from_le_bytes([
-                    data[4], data[5], data[6], data[7], data[8], data[9], data[10], data[11],
-                ]);
-                let ppid = u32::from_le_bytes([data[12], data[13], data[14], data[15]]);
+            EVENT_ID_PROCESS_START => {
+                // Version-agnostic TDH property parsing with raw-offset fallback.
+                let pid = tdh_read_u32(record, PROP_PROCESS_ID).or_else(|| {
+                    (data.len() >= 4)
+                        .then(|| u32::from_le_bytes([data[0], data[1], data[2], data[3]]))
+                });
+                let Some(pid) = pid else {
+                    return;
+                };
                 if pid == 0 {
                     return;
                 }
-                if let Some((path, win32_create_time)) = query_process_image_path_and_time(pid) {
-                    let create_time = if etw_create_time != 0 {
-                        etw_create_time
+
+                let etw_create_time = tdh_read_u64(record, PROP_CREATE_TIME)
+                    .or_else(|| {
+                        (data.len() >= 12).then(|| {
+                            u64::from_le_bytes([
+                                data[4], data[5], data[6], data[7], data[8], data[9], data[10],
+                                data[11],
+                            ])
+                        })
+                    })
+                    .unwrap_or(0);
+
+                let etw_ppid = tdh_read_u32(record, PROP_PARENT_PROCESS_ID)
+                    .or_else(|| {
+                        (data.len() >= 16)
+                            .then(|| u32::from_le_bytes([data[12], data[13], data[14], data[15]]))
+                    })
+                    .unwrap_or(0);
+
+                let (path, create_time, ppid) =
+                    if let Some((win32_path, win32_ct, win32_ppid)) = query_process_metadata(pid) {
+                        let ct = if etw_create_time != 0 {
+                            etw_create_time
+                        } else {
+                            win32_ct
+                        };
+                        let parent = if etw_ppid != 0 { etw_ppid } else { win32_ppid };
+                        (win32_path, ct, parent)
+                    } else if let Some(raw_img) = tdh_read_string(record, PROP_IMAGE_NAME) {
+                        // Ultra-short-lived process already exited before OpenProcess: recover from ETW ImageName.
+                        let dos_path = nt_device_path_to_dos_path(&raw_img);
+                        let canonical = canonicalize_windows_path(&dos_path);
+                        (canonical, etw_create_time, etw_ppid)
                     } else {
-                        win32_create_time
+                        return;
                     };
-                    cache.record_etw_start(ProcessInfo::new(pid, ppid, create_time, path));
-                }
+
+                ctx.cache.record_etw_start_precompute(
+                    ProcessInfo::new(pid, ppid, create_time, path),
+                    &ctx.matcher,
+                );
             }
-            EVENT_ID_PROCESS_STOP if data.len() >= 12 => {
-                let pid = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                let create_time = u64::from_le_bytes([
-                    data[4], data[5], data[6], data[7], data[8], data[9], data[10], data[11],
-                ]);
-                if pid != 0 {
-                    cache.mark_exited(pid, create_time);
+            EVENT_ID_PROCESS_STOP => {
+                let pid = tdh_read_u32(record, PROP_PROCESS_ID).or_else(|| {
+                    (data.len() >= 4)
+                        .then(|| u32::from_le_bytes([data[0], data[1], data[2], data[3]]))
+                });
+                let Some(pid) = pid else {
+                    return;
+                };
+                if pid == 0 {
+                    return;
                 }
+                let create_time = tdh_read_u64(record, PROP_CREATE_TIME)
+                    .or_else(|| {
+                        (data.len() >= 12).then(|| {
+                            u64::from_le_bytes([
+                                data[4], data[5], data[6], data[7], data[8], data[9], data[10],
+                                data[11],
+                            ])
+                        })
+                    })
+                    .unwrap_or(0);
+                ctx.cache.mark_exited(pid, create_time);
             }
             _ => {}
         }
@@ -431,7 +1099,7 @@ mod win_etw {
     }
 
     impl EtwProcessMonitor {
-        pub fn start(cache: Arc<ProcessCache>) -> Result<Self> {
+        pub fn start(cache: Arc<ProcessCache>, matcher: Arc<RuleMatcher>) -> Result<Self> {
             let session_wide = encode_wide_nul(SESSION_NAME);
             // Clean up any stale session left by an unclean previous exit.
             stop_session_by_name(&session_wide);
@@ -483,7 +1151,7 @@ mod win_etw {
                 ));
             }
 
-            let ctx_ptr = Arc::into_raw(cache);
+            let ctx_ptr = Arc::into_raw(Arc::new(EtwContext { cache, matcher }));
             let mut open_name = session_wide.clone();
             let mut logfile = EVENT_TRACE_LOGFILEW::default();
             logfile.LoggerName = PWSTR(open_name.as_mut_ptr());
@@ -512,7 +1180,7 @@ mod win_etw {
                     }
                     // Reclaim the Arc passed via EVENT_TRACE_LOGFILEW.Context once callbacks cease.
                     unsafe {
-                        let _ = Arc::from_raw(ctx_addr as *const ProcessCache);
+                        let _ = Arc::from_raw(ctx_addr as *const EtwContext);
                     }
                 })
                 .map_err(|err| {
@@ -556,17 +1224,25 @@ mod win_etw {
 }
 
 #[cfg(windows)]
-pub use win_etw::{hydrate_from_snapshot, query_process_image_path_and_time, EtwProcessMonitor};
+pub use win_etw::{
+    hydrate_from_snapshot, query_process_image_path_and_time, query_process_metadata,
+    EtwProcessMonitor,
+};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::process::{RuleMatchReason, RuleSetConfig};
 
     #[test]
-    fn normalize_path_handles_slashes_and_extended_prefix() {
+    fn normalize_path_handles_slashes_extended_and_unc_prefix() {
         assert_eq!(
             normalize_windows_path(r"\\?\C:/Program Files/App/curl.exe"),
             r"C:\Program Files\App\curl.exe"
+        );
+        assert_eq!(
+            normalize_windows_path(r"\\?\UNC\fileserver\tools\python.exe"),
+            r"\\fileserver\tools\python.exe"
         );
         assert_eq!(
             extract_exe_name(r"c:\program files\app\curl.exe"),
@@ -575,43 +1251,78 @@ mod tests {
     }
 
     #[test]
-    fn lineage_walks_parent_chain_and_stops_on_pid_reuse() {
+    fn composite_key_preserves_exited_parent_across_pid_reuse() {
         let cache = ProcessCache::new();
-        cache.upsert(ProcessInfo::new(
-            100,
-            4,
-            1000,
-            r"C:\Apps\launcher.exe".to_owned(),
-        ));
-        cache.upsert(ProcessInfo::new(
-            200,
-            100,
-            2000,
-            r"C:\Apps\worker.exe".to_owned(),
-        ));
-        cache.upsert(ProcessInfo::new(
-            300,
-            200,
-            3000,
-            r"C:\Tools\curl.exe".to_owned(),
-        ));
-
-        let child = cache.get_active(300).unwrap();
-        let chain = cache.collect_lineage_from(child, MAX_TREE_DEPTH);
-        let pids: Vec<u32> = chain.iter().map(|p| p.pid).collect();
-        assert_eq!(pids, vec![300, 200, 100]);
-
-        // Simulate PID 100 being reused AFTER PID 200 started (create_time 9999 > 2000).
-        cache.upsert(ProcessInfo::new(
-            100,
-            4,
+        let matcher = RuleMatcher::from_config_with_self_pid(
             9999,
-            r"C:\Apps\unrelated.exe".to_owned(),
-        ));
-        let child2 = cache.get_active(300).unwrap();
-        let chain2 = cache.collect_lineage_from(child2, MAX_TREE_DEPTH);
-        let pids2: Vec<u32> = chain2.iter().map(|p| p.pid).collect();
-        assert_eq!(pids2, vec![300, 200]);
+            RuleSetConfig {
+                include_exe: vec![r"D:\EnvA\python.exe".into()],
+                inherit_children: true,
+                ..Default::default()
+            },
+        );
+
+        // Parent PID 100 (EnvA\python.exe, create_time=1000) starts and is precomputed as Proxy.
+        let parent_dec = cache.record_etw_start_precompute(
+            ProcessInfo::new(100, 4, 1000, r"D:\EnvA\python.exe".to_owned()),
+            &matcher,
+        );
+        assert!(parent_dec.should_proxy);
+        assert_eq!(parent_dec.reason, RuleMatchReason::ExactPath);
+
+        // Child PID 200 (curl.exe, create_time=2000) starts under PID 100 -> inherits Proxy immediately.
+        let child_dec = cache.record_etw_start_precompute(
+            ProcessInfo::new(200, 100, 2000, r"C:\Windows\System32\curl.exe".to_owned()),
+            &matcher,
+        );
+        assert!(child_dec.should_proxy);
+        assert_eq!(child_dec.reason, RuleMatchReason::InheritedFromParent);
+
+        // Parent PID 100 exits, then Windows immediately reuses PID 100 for unrelated notepad.exe (create_time=3000).
+        cache.mark_exited(100, 1000);
+        let reused_dec = cache.record_etw_start_precompute(
+            ProcessInfo::new(100, 4, 3000, r"C:\Windows\System32\notepad.exe".to_owned()),
+            &matcher,
+        );
+        assert!(!reused_dec.should_proxy);
+
+        // Both incarnations coexist under distinct `(PID, CreateTime)` keys!
+        assert!(cache
+            .get_by_key(ProcessKey {
+                pid: 100,
+                create_time: 1000
+            })
+            .is_some());
+        assert!(cache
+            .get_by_key(ProcessKey {
+                pid: 100,
+                create_time: 3000
+            })
+            .is_some());
+
+        // Time-aware connection lookup for a socket opened at T=1500 resolves the OLD EnvA\python.exe!
+        let old_conn_proc = cache.get_for_connection(100, 1500).unwrap();
+        assert_eq!(old_conn_proc.create_time, 1000);
+        assert!(old_conn_proc.decision.unwrap().should_proxy);
+
+        // Time-aware connection lookup for a socket opened at T=3500 resolves the NEW notepad.exe!
+        let new_conn_proc = cache.get_for_connection(100, 3500).unwrap();
+        assert_eq!(new_conn_proc.create_time, 3000);
+        assert!(!new_conn_proc.decision.unwrap().should_proxy);
+
+        // Child PID 200's lineage still resolves the original `(100, 1000)` parent, NOT `(100, 3000)`!
+        let chain = cache.collect_lineage_from(cache.get_active(200).unwrap(), MAX_TREE_DEPTH);
+        assert_eq!(chain.len(), 2);
+        assert_eq!(chain[1].create_time, 1000);
+        assert_eq!(chain[1].image_path_lower, r"d:\enva\python.exe");
+
+        // Grandchild PID 300 spawned by PID 200 STILL inherits Proxy in O(1)!
+        let grandchild_dec = cache.record_etw_start_precompute(
+            ProcessInfo::new(300, 200, 4000, r"C:\Tools\helper.exe".to_owned()),
+            &matcher,
+        );
+        assert!(grandchild_dec.should_proxy);
+        assert_eq!(grandchild_dec.reason, RuleMatchReason::InheritedFromParent);
     }
 
     #[test]
@@ -629,25 +1340,103 @@ mod tests {
     }
 
     #[test]
-    fn delayed_process_stop_does_not_mark_reused_pid_exited() {
+    fn delayed_process_stop_does_not_mark_reused_pid_exited_and_gc_prunes_history() {
         let cache = ProcessCache::new();
+        cache.record_etw_start(ProcessInfo::new(
+            500,
+            100,
+            1000,
+            r"C:\Apps\old_curl.exe".to_owned(),
+        ));
         cache.record_etw_start(ProcessInfo::new(
             500,
             100,
             5000,
             r"C:\Apps\new_app.exe".to_owned(),
         ));
-        // Delayed stop from older incarnation (create_time = 1000) must be ignored.
+
+        // Delayed stop from older incarnation (create_time = 1000) only marks (500, 1000) exited.
         cache.mark_exited(500, 1000);
+        let active = cache.get_active(500).unwrap();
+        assert_eq!(active.create_time, 5000);
+
+        // Zero grace GC reclaims ONLY the exited (500, 1000) incarnation.
+        assert_eq!(cache.gc_exited(Duration::ZERO), 1);
+        assert!(cache
+            .get_by_key(ProcessKey {
+                pid: 500,
+                create_time: 1000
+            })
+            .is_none());
         assert!(cache.get_active(500).is_some());
 
-        // Matching incarnation stop marks exited, while get_any still sees it for tree checks.
+        // Matching incarnation stop marks (500, 5000) exited, then GC reclaims it.
         cache.mark_exited(500, 5000);
         assert!(cache.get_active(500).is_none());
         assert!(cache.get_any(500).is_some());
-
-        // Zero grace GC reclaims the exited entry.
         assert_eq!(cache.gc_exited(Duration::ZERO), 1);
         assert!(cache.get_any(500).is_none());
+        assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn recompute_all_handles_out_of_order_snapshot_parent_inheritance() {
+        let cache = ProcessCache::new();
+        // Insert child before parent (simulating unordered snapshot) with unknown create_time=0.
+        cache.upsert(ProcessInfo::new(
+            300,
+            200,
+            0,
+            r"C:\Tools\curl.exe".to_owned(),
+        ));
+        cache.upsert(ProcessInfo::new(
+            200,
+            100,
+            0,
+            r"C:\Windows\System32\cmd.exe".to_owned(),
+        ));
+        cache.upsert(ProcessInfo::new(
+            100,
+            4,
+            0,
+            r"D:\WorkTools\launcher.exe".to_owned(),
+        ));
+
+        let matcher = RuleMatcher::from_config_with_self_pid(
+            9999,
+            RuleSetConfig {
+                include_dir: vec![r"D:\WorkTools".into()],
+                inherit_children: true,
+                ..Default::default()
+            },
+        );
+
+        cache.recompute_all(&matcher);
+        assert!(cache.get_active(100).unwrap().decision.unwrap().should_proxy);
+        assert!(cache.get_active(200).unwrap().decision.unwrap().should_proxy);
+        assert!(cache.get_active(300).unwrap().decision.unwrap().should_proxy);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn canonicalize_expands_symlinks_to_real_target() {
+        use std::os::unix::fs::symlink;
+        let base = std::env::temp_dir().join(format!(
+            "hairpin_proxy_symlink_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let real_file = base.join("real_python.exe");
+        let link_file = base.join("link_python.exe");
+        std::fs::write(&real_file, b"dummy").unwrap();
+        symlink(&real_file, &link_file).unwrap();
+
+        let resolved_link = canonicalize_windows_path(&link_file.to_string_lossy());
+        let resolved_real = canonicalize_windows_path(&real_file.to_string_lossy());
+        assert_eq!(resolved_link, resolved_real);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
