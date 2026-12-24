@@ -712,6 +712,7 @@ fn process_outbound_packet(
     if meta.src_port >= cfg.base_port && meta.src_port < port_end {
         let key = NatKey {
             local_ip: meta.src_ip,
+            remote_ip: meta.dst_ip,
             app_port: meta.dst_port,
         };
         if let Some(entry) = nat.get_and_touch(&key) {
@@ -726,6 +727,7 @@ fn process_outbound_packet(
     // Path B: outbound packet from application (LocalIP:AppPort -> Remote:OrigDstPort)
     let key = NatKey {
         local_ip: meta.src_ip,
+        remote_ip: meta.dst_ip,
         app_port: meta.src_port,
     };
     let dst = SocketAddrV4::new(meta.dst_ip, meta.dst_port);
@@ -807,7 +809,7 @@ fn apply_lookup_outcome<B: PacketFrame>(
                 );
                 mstcp_slots.push(outcome.slot_id);
             } else {
-                // Another active flow already owns this `(local_ip, app_port)`; fail open.
+                // Another active flow already owns this `(local_ip, remote_ip, app_port)`; fail open.
                 adapter_slots.push(outcome.slot_id);
             }
         }
@@ -983,7 +985,11 @@ mod tests {
         let remote_ip = Ipv4Addr::new(93, 184, 216, 34);
         let app_port = 54321;
         let dst_port = 443;
-        let key = NatKey { local_ip, app_port };
+        let key = NatKey {
+            local_ip,
+            remote_ip,
+            app_port,
+        };
         let dst = SocketAddrV4::new(remote_ip, dst_port);
 
         let nat = NatTable::new();
@@ -1031,7 +1037,11 @@ mod tests {
         let remote_ip = Ipv4Addr::new(93, 184, 216, 34);
         let app_port = 54322;
         let dst_port = 443;
-        let key = NatKey { local_ip, app_port };
+        let key = NatKey {
+            local_ip,
+            remote_ip,
+            app_port,
+        };
         let dst = SocketAddrV4::new(remote_ip, dst_port);
 
         let nat = NatTable::new();
@@ -1085,10 +1095,12 @@ mod tests {
         let remote2 = Ipv4Addr::new(1, 1, 1, 1);
         let key1 = NatKey {
             local_ip,
+            remote_ip: remote1,
             app_port: 54323,
         };
         let key2 = NatKey {
             local_ip,
+            remote_ip: remote2,
             app_port: 54324,
         };
 

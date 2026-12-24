@@ -12,11 +12,12 @@ const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 struct NatCloseGuard {
     nat: Arc<NatTable>,
     key: NatKey,
+    flow_id: u64,
 }
 
 impl Drop for NatCloseGuard {
     fn drop(&mut self) {
-        self.nat.mark_closed(&self.key);
+        self.nat.mark_closed(&self.key, self.flow_id);
     }
 }
 
@@ -75,17 +76,12 @@ async fn handle_client(
 
     let key = NatKey {
         local_ip: *local_v4.ip(),
+        remote_ip: *peer_v4.ip(),
         app_port: peer_v4.port(),
     };
     let entry = nat
         .mark_accepted(&key)
         .ok_or_else(|| anyhow!("missing NAT entry for {key:?}"))?;
-
-    // Guarantee NAT entry enters closed grace period on every exit path (including errors)
-    let _close_guard = NatCloseGuard {
-        nat: Arc::clone(&nat),
-        key,
-    };
 
     if entry.orig_dst.ip() != peer_v4.ip() {
         return Err(anyhow!(
@@ -94,6 +90,14 @@ async fn handle_client(
             peer_v4.ip()
         ));
     }
+
+    // Guarantee NAT entry enters closed grace period on every exit path (including errors),
+    // scoped strictly to this flow_id so port reuse cannot close a newer active flow.
+    let _close_guard = NatCloseGuard {
+        nat: Arc::clone(&nat),
+        key,
+        flow_id: entry.flow_id,
+    };
 
     let orig_dst = entry.orig_dst;
     debug!(
@@ -167,4 +171,52 @@ async fn connect_via_socks5(proxy_addr: SocketAddrV4, target: SocketAddrV4) -> R
     }
 
     Ok(stream)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    #[test]
+    fn close_guard_drop_only_closes_matching_flow_id() {
+        let nat = Arc::new(NatTable::new());
+        let remote_ip = Ipv4Addr::new(93, 184, 216, 34);
+        let key = NatKey {
+            local_ip: Ipv4Addr::new(192, 168, 1, 10),
+            remote_ip,
+            app_port: 54321,
+        };
+        let dst_a = SocketAddrV4::new(remote_ip, 80);
+        let dst_b = SocketAddrV4::new(remote_ip, 443);
+
+        nat.insert(key, dst_a, 18080);
+        let entry_a = nat.mark_accepted(&key).unwrap();
+        let guard_a = NatCloseGuard {
+            nat: Arc::clone(&nat),
+            key,
+            flow_id: entry_a.flow_id,
+        };
+
+        // Port reused on the same NatKey before guard_a drops
+        nat.insert(key, dst_b, 18080);
+        let entry_b = nat.mark_accepted(&key).unwrap();
+        let guard_b = NatCloseGuard {
+            nat: Arc::clone(&nat),
+            key,
+            flow_id: entry_b.flow_id,
+        };
+
+        // Dropping guard_a must NOT mark Flow B closed
+        drop(guard_a);
+        let snap_after_a = nat.get_and_touch(&key).unwrap();
+        assert_eq!(snap_after_a.flow_id, entry_b.flow_id);
+        assert!(!snap_after_a.closed);
+
+        // Dropping guard_b marks Flow B closed
+        drop(guard_b);
+        let snap_after_b = nat.get_and_touch(&key).unwrap();
+        assert_eq!(snap_after_b.flow_id, entry_b.flow_id);
+        assert!(snap_after_b.closed);
+    }
 }
