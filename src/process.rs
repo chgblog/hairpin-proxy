@@ -198,10 +198,17 @@ pub trait ProcessTableProvider: Send + 'static {
     fn refresh_udp(&mut self, out: &mut UdpTableSnapshot) -> bool;
     fn query_image_path(&self, pid: u32) -> Option<String>;
 
+    /// Lightweight creation FILETIME query (`OpenProcess` + `GetProcessTimes`) used in non-ETW
+    /// mode to verify cached PID entries have not been reused by a newer process.
+    fn query_process_create_time(&self, _pid: u32) -> Option<u64> {
+        None
+    }
+
     /// On-demand fallback when a PID is missing from the L3 ETW cache.
     fn query_process_info(&self, pid: u32) -> Option<ProcessInfo> {
         let path = self.query_image_path(pid)?;
-        Some(ProcessInfo::new_canonical(pid, 0, 0, path))
+        let create_time = self.query_process_create_time(pid).unwrap_or(0);
+        Some(ProcessInfo::new_canonical(pid, 0, create_time, path))
     }
 }
 
@@ -1291,6 +1298,10 @@ impl ProcessTableProvider for WindowsProcessTableProvider {
 
     fn query_image_path(&self, pid: u32) -> Option<String> {
         crate::process_cache::query_process_image_path_and_time(pid).map(|(p, _)| p)
+    }
+
+    fn query_process_create_time(&self, pid: u32) -> Option<u64> {
+        crate::process_cache::query_process_create_time(pid)
     }
 
     fn query_process_info(&self, pid: u32) -> Option<ProcessInfo> {

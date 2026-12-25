@@ -92,7 +92,7 @@ struct Cli {
     #[arg(long)]
     no_inherit_children: bool,
 
-    /// Disable real-time ETW process cache (use ToolHelp snapshot + on-demand fallback only)
+    /// Disable real-time ETW process cache (use short-TTL verified on-demand queries only)
     #[arg(long)]
     no_etw: bool,
 
@@ -105,10 +105,12 @@ struct Cli {
 fn format_excluded_pids(pids: &[u32], process_cache: &ProcessCache) -> String {
     pids.iter()
         .map(|&pid| {
-            let name = process_cache
-                .get_active(pid)
-                .map(|info| info.image_path)
-                .or_else(|| process_cache::query_process_metadata(pid).map(|(p, _, _)| p));
+            let name = if process_cache.is_etw_active() {
+                process_cache.get_active(pid).map(|info| info.image_path)
+            } else {
+                None
+            }
+            .or_else(|| process_cache::query_process_metadata(pid).map(|(p, _, _)| p));
             match name {
                 Some(path) => format!("{pid} ({path})"),
                 None => pid.to_string(),
@@ -146,7 +148,13 @@ fn refresh_upstream_auto_exclude(
     let pids = process::query_upstream_listener_pids(upstream, &local_ips);
     let changed = matcher.set_auto_excluded_pids(pids.iter().copied());
     if changed {
-        process_cache.recompute_all(matcher);
+        if process_cache.is_etw_active() {
+            process_cache.recompute_all(matcher);
+        } else {
+            // In non-ETW degraded mode, drop ephemeral entries so updated upstream PIDs
+            // take effect immediately on the next verified lookup.
+            process_cache.clear();
+        }
         let effective = matcher.auto_excluded_pids();
         if effective.is_empty() {
             warn!(
@@ -237,10 +245,6 @@ fn main() -> Result<()> {
             inherit_children: cli.inherit_children || !cli.no_inherit_children,
         }));
         let process_cache = Arc::new(ProcessCache::new());
-        match process_cache::hydrate_from_snapshot(&process_cache, &matcher) {
-            Ok(n) => info!("L3 process cache hydrated and precomputed for {n} running processes"),
-            Err(err) => warn!("failed to hydrate initial process snapshot: {err:#}"),
-        }
 
         let watch_local_upstream = match (cli.upstream, cli.no_auto_exclude_upstream) {
             (Some(upstream), false) => {
@@ -256,16 +260,31 @@ fn main() -> Result<()> {
         };
 
         let etw_monitor = if cli.no_etw {
-            info!("L3 ETW real-time process cache disabled via --no-etw");
+            info!(
+                "L3 ETW real-time process cache disabled via --no-etw; using {}s verified short-TTL cache",
+                process_cache.no_etw_ttl().as_secs()
+            );
             None
         } else {
             match process_cache::EtwProcessMonitor::start(
                 Arc::clone(&process_cache),
                 Arc::clone(&matcher),
             ) {
-                Ok(mon) => Some(mon),
+                Ok(mon) => {
+                    match process_cache::hydrate_from_snapshot(&process_cache, &matcher) {
+                        Ok(n) => info!(
+                            "L3 process cache hydrated and precomputed for {n} running processes"
+                        ),
+                        Err(err) => warn!("failed to hydrate initial process snapshot: {err:#}"),
+                    }
+                    Some(mon)
+                }
                 Err(err) => {
-                    warn!("ETW process monitor unavailable ({err:#}); falling back to on-demand queries");
+                    process_cache.clear();
+                    warn!(
+                        "ETW process monitor unavailable ({err:#}); using {}s verified short-TTL on-demand queries",
+                        process_cache.no_etw_ttl().as_secs()
+                    );
                     None
                 }
             }
@@ -300,7 +319,7 @@ fn main() -> Result<()> {
                 let removed_proc = cache_gc.gc_exited(Duration::from_secs(60));
                 if removed_nat > 0 || removed_proc > 0 {
                     info!(
-                        "GC removed {removed_nat} stale NAT entries and {removed_proc} exited process records"
+                        "GC removed {removed_nat} stale NAT entries and {removed_proc} stale process records"
                     );
                 }
             }
