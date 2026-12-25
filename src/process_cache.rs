@@ -2,11 +2,14 @@ use crate::process::{PrecomputedDecision, RuleMatcher};
 use dashmap::DashMap;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// Maximum ancestor hops walked during process-tree evaluation.
 pub const MAX_TREE_DEPTH: usize = 32;
+
+/// Default short TTL for ephemeral cache entries when ETW is disabled or unavailable.
+pub const DEFAULT_NO_ETW_TTL: Duration = Duration::from_secs(2);
 
 /// Composite key `(PID, ProcessCreationTime)` preventing Windows PID reuse mismatches
 /// under high-frequency short-lived process workloads (e.g., scripted `curl.exe` loops).
@@ -65,6 +68,12 @@ impl ProcessInfo {
             create_time: self.create_time,
         }
     }
+}
+
+#[derive(Debug, Clone)]
+struct CacheRecord {
+    info: ProcessInfo,
+    cached_at: Instant,
 }
 
 /// Normalizes a Windows path: trims surrounding whitespace, converts `/` to `\`,
@@ -131,13 +140,22 @@ pub struct ProcessCacheStats {
 ///
 /// Keyed by `(PID, ProcessCreationTime)` (`ProcessKey`) so short-lived process PID reuse
 /// never overwrites an exited parent record or misattributes in-flight connections.
+///
+/// When `etw_active` is `false` (`--no-etw` or ETW startup/runtime failure), the cache
+/// operates in fail-safe degraded mode: entries are short-TTL (`no_etw_ttl`), must be
+/// verified against live `GetProcessTimes` on hit, and are automatically swept by `gc_exited`
+/// even when `mark_exited` is never called.
 pub struct ProcessCache {
     /// Primary `ProcessMap` keyed by `(PID, ProcessCreationTime)`.
-    records: DashMap<ProcessKey, ProcessInfo>,
+    records: DashMap<ProcessKey, CacheRecord>,
     /// Fast secondary index: `PID -> active ProcessCreationTime`.
     active_pid: DashMap<u32, u64>,
     /// Secondary history index: `PID -> sorted list of known ProcessCreationTime`s.
     pid_history: DashMap<u32, Vec<u64>>,
+    /// Whether a live ETW `ProcessStart`/`ProcessStop` stream is currently maintaining this cache.
+    etw_active: AtomicBool,
+    /// Maximum lifetime for ephemeral entries when ETW is inactive.
+    no_etw_ttl: Duration,
     etw_starts: AtomicU64,
     etw_stops: AtomicU64,
     cache_hits: AtomicU64,
@@ -153,16 +171,34 @@ impl Default for ProcessCache {
 
 impl ProcessCache {
     pub fn new() -> Self {
+        Self::with_no_etw_ttl(DEFAULT_NO_ETW_TTL)
+    }
+
+    pub fn with_no_etw_ttl(no_etw_ttl: Duration) -> Self {
         Self {
             records: DashMap::new(),
             active_pid: DashMap::new(),
             pid_history: DashMap::new(),
+            etw_active: AtomicBool::new(false),
+            no_etw_ttl,
             etw_starts: AtomicU64::new(0),
             etw_stops: AtomicU64::new(0),
             cache_hits: AtomicU64::new(0),
             cache_misses: AtomicU64::new(0),
             precomputed_decisions: AtomicU64::new(0),
         }
+    }
+
+    pub fn set_etw_active(&self, active: bool) {
+        self.etw_active.store(active, Ordering::Release);
+    }
+
+    pub fn is_etw_active(&self) -> bool {
+        self.etw_active.load(Ordering::Acquire)
+    }
+
+    pub fn no_etw_ttl(&self) -> Duration {
+        self.no_etw_ttl
     }
 
     /// Inserts or updates a process record keyed by `(pid, create_time)` without precomputing rules.
@@ -174,11 +210,17 @@ impl ProcessCache {
 
         // Preserve any already-recorded exited_at / decision if an older out-of-order refresh arrives.
         if let Some(existing) = self.records.get(&key) {
-            if existing.exited_at.is_some() && is_active {
+            if existing.info.exited_at.is_some() && is_active {
                 return;
             }
         }
-        self.records.insert(key, info);
+        self.records.insert(
+            key,
+            CacheRecord {
+                info,
+                cached_at: Instant::now(),
+            },
+        );
 
         {
             let mut times = self.pid_history.entry(pid).or_default();
@@ -196,6 +238,18 @@ impl ProcessCache {
                 }
             }
         }
+    }
+
+    /// Inserts a short-TTL record in non-ETW degraded mode.
+    ///
+    /// - Refuses entries with `create_time == 0` because they cannot be verified against PID reuse.
+    /// - Evicts any prior incarnation of `info.pid` first so `pid_history` stays bounded without ETW.
+    pub fn upsert_ephemeral(&self, info: ProcessInfo) {
+        if info.create_time == 0 || info.exited_at.is_some() {
+            return;
+        }
+        self.evict_pid(info.pid);
+        self.upsert(info);
     }
 
     /// Inserts `info` into `ProcessMap` and immediately precomputes its rule decision
@@ -236,14 +290,14 @@ impl ProcessCache {
         key: ProcessKey,
         matcher: &RuleMatcher,
     ) -> Option<PrecomputedDecision> {
-        let info = self.records.get(&key).map(|e| e.clone())?;
+        let info = self.records.get(&key).map(|e| e.info.clone())?;
         if let Some(dec) = info.decision {
             return Some(dec);
         }
         let parent_decision = self.resolve_parent_decision(info.ppid, info.create_time, matcher);
         let decision = matcher.evaluate_with_parent(&info, parent_decision);
         if let Some(mut entry) = self.records.get_mut(&key) {
-            entry.decision = Some(decision);
+            entry.info.decision = Some(decision);
         }
         self.precomputed_decisions.fetch_add(1, Ordering::Relaxed);
         Some(decision)
@@ -251,12 +305,16 @@ impl ProcessCache {
 
     /// Recomputes precomputed decisions for every cached process in parent-before-child order.
     pub fn recompute_all(&self, matcher: &RuleMatcher) {
-        let mut all: Vec<ProcessInfo> = self.records.iter().map(|e| e.value().clone()).collect();
+        let mut all: Vec<ProcessInfo> = self
+            .records
+            .iter()
+            .map(|e| e.value().info.clone())
+            .collect();
         sort_processes_parent_first(&mut all);
 
         // Clear stale decisions first so parents always supply fresh propagation flags.
         for mut entry in self.records.iter_mut() {
-            entry.decision = None;
+            entry.info.decision = None;
         }
         for info in all {
             let key = info.key();
@@ -264,10 +322,35 @@ impl ProcessCache {
                 self.resolve_parent_decision(info.ppid, info.create_time, matcher);
             let decision = matcher.evaluate_with_parent(&info, parent_decision);
             if let Some(mut entry) = self.records.get_mut(&key) {
-                entry.decision = Some(decision);
+                entry.info.decision = Some(decision);
             }
             self.precomputed_decisions.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    /// Removes all cached incarnations of `pid` from primary and secondary indices.
+    pub fn evict_pid(&self, pid: u32) {
+        if let Some((_, active_ct)) = self.active_pid.remove(&pid) {
+            self.records.remove(&ProcessKey {
+                pid,
+                create_time: active_ct,
+            });
+        }
+        if let Some((_, times)) = self.pid_history.remove(&pid) {
+            for ct in times {
+                self.records.remove(&ProcessKey {
+                    pid,
+                    create_time: ct,
+                });
+            }
+        }
+    }
+
+    /// Drops all cached process records and secondary indices.
+    pub fn clear(&self) {
+        self.records.clear();
+        self.active_pid.clear();
+        self.pid_history.clear();
     }
 
     /// Marks the exact `(pid, create_time)` incarnation as exited.
@@ -290,8 +373,8 @@ impl ProcessCache {
         };
         let mut marked = false;
         if let Some(mut entry) = self.records.get_mut(&key) {
-            if entry.exited_at.is_none() {
-                entry.exited_at = Some(Instant::now());
+            if entry.info.exited_at.is_none() {
+                entry.info.exited_at = Some(Instant::now());
             }
             marked = true;
         } else if create_time != 0 {
@@ -301,8 +384,8 @@ impl ProcessCache {
                 create_time: 0,
             };
             if let Some(mut entry) = self.records.get_mut(&zero_key) {
-                if entry.exited_at.is_none() {
-                    entry.exited_at = Some(Instant::now());
+                if entry.info.exited_at.is_none() {
+                    entry.info.exited_at = Some(Instant::now());
                 }
                 marked = true;
             }
@@ -322,7 +405,7 @@ impl ProcessCache {
 
     /// Direct O(1) lookup by exact `(PID, ProcessCreationTime)` key.
     pub fn get_by_key(&self, key: ProcessKey) -> Option<ProcessInfo> {
-        self.records.get(&key).map(|e| e.clone())
+        self.records.get(&key).map(|e| e.info.clone())
     }
 
     /// Returns metadata for the currently active (non-exited) incarnation of `pid`.
@@ -333,9 +416,9 @@ impl ProcessCache {
                 create_time: ct,
             };
             if let Some(entry) = self.records.get(&key) {
-                if entry.exited_at.is_none() {
+                if entry.info.exited_at.is_none() {
                     self.cache_hits.fetch_add(1, Ordering::Relaxed);
-                    return Some(entry.clone());
+                    return Some(entry.info.clone());
                 }
             }
         }
@@ -343,7 +426,63 @@ impl ProcessCache {
         None
     }
 
-    /// Time-aware lookup for an L2 socket owner `(pid, conn_create_time)`.
+    /// Verified short-TTL lookup for non-ETW mode (`--no-etw` or ETW failure).
+    ///
+    /// Returns a cached entry only if:
+    /// 1. The entry is active, has a non-zero `create_time`, and is strictly younger than `no_etw_ttl`.
+    /// 2. `query_create_time(pid)` confirms the live OS process still has the exact same `create_time`.
+    ///
+    /// On expiry, missing live process, or PID-reuse mismatch, immediately evicts `pid` from the cache.
+    pub fn get_verified_for_non_etw<F>(
+        &self,
+        pid: u32,
+        query_create_time: F,
+    ) -> Option<ProcessInfo>
+    where
+        F: FnOnce(u32) -> Option<u64>,
+    {
+        let active_ct = match self.active_pid.get(&pid).map(|v| *v) {
+            Some(ct) => ct,
+            None => {
+                self.cache_misses.fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+        };
+
+        let key = ProcessKey {
+            pid,
+            create_time: active_ct,
+        };
+        let cached = self.records.get(&key).map(|e| e.clone());
+        let Some(rec) = cached else {
+            self.evict_pid(pid);
+            self.cache_misses.fetch_add(1, Ordering::Relaxed);
+            return None;
+        };
+
+        if rec.info.exited_at.is_some()
+            || rec.info.create_time == 0
+            || rec.cached_at.elapsed() >= self.no_etw_ttl
+        {
+            self.evict_pid(pid);
+            self.cache_misses.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+
+        match query_create_time(pid) {
+            Some(live_ct) if live_ct != 0 && live_ct == rec.info.create_time => {
+                self.cache_hits.fetch_add(1, Ordering::Relaxed);
+                Some(rec.info)
+            }
+            _ => {
+                self.evict_pid(pid);
+                self.cache_misses.fetch_add(1, Ordering::Relaxed);
+                None
+            }
+        }
+    }
+
+    /// Time-aware lookup for an L2 socket owner `(pid, conn_create_time)` in ETW mode.
     ///
     /// - Fast path: if the active incarnation started at or before `conn_create_time` (or
     ///   `conn_create_time == 0`), returns it in O(1).
@@ -362,9 +501,9 @@ impl ProcessCache {
                     create_time: active_ct,
                 };
                 if let Some(entry) = self.records.get(&key) {
-                    if entry.exited_at.is_none() {
+                    if entry.info.exited_at.is_none() {
                         self.cache_hits.fetch_add(1, Ordering::Relaxed);
-                        return Some(entry.clone());
+                        return Some(entry.info.clone());
                     }
                 }
             }
@@ -386,7 +525,7 @@ impl ProcessCache {
                 pid,
                 create_time: ct,
             }) {
-                return Some(entry.clone());
+                return Some(entry.info.clone());
             }
         }
         let latest_ct = self
@@ -398,7 +537,7 @@ impl ProcessCache {
                 pid,
                 create_time: latest_ct,
             })
-            .map(|e| e.clone())
+            .map(|e| e.info.clone())
     }
 
     /// Finds the exact `(ppid, parent_create_time)` parent incarnation that could have spawned
@@ -426,7 +565,7 @@ impl ProcessCache {
                     pid,
                     create_time: ct,
                 }) {
-                    return Some(entry.clone());
+                    return Some(entry.info.clone());
                 }
             }
         }
@@ -452,7 +591,7 @@ impl ProcessCache {
                 None => {
                     let computed = matcher.evaluate_with_parent(&ancestor, upstream);
                     if let Some(mut entry) = self.records.get_mut(&ancestor.key()) {
-                        entry.decision = Some(computed);
+                        entry.info.decision = Some(computed);
                     }
                     self.precomputed_decisions.fetch_add(1, Ordering::Relaxed);
                     computed
@@ -497,35 +636,49 @@ impl ProcessCache {
         chain
     }
 
+    fn prune_secondary_indices_for_key(&self, key: ProcessKey) {
+        let mut empty_history = false;
+        if let Some(mut times) = self.pid_history.get_mut(&key.pid) {
+            times.retain(|&ct| ct != key.create_time);
+            empty_history = times.is_empty();
+        }
+        if empty_history {
+            self.pid_history.remove(&key.pid);
+        }
+        let stale_active = self
+            .active_pid
+            .get(&key.pid)
+            .map(|ct| *ct == key.create_time)
+            .unwrap_or(false);
+        if stale_active {
+            self.active_pid.remove(&key.pid);
+        }
+    }
+
     /// Reclaims exited `(PID, CreateTime)` records older than `grace` and prunes secondary indices.
+    /// When ETW is inactive (`!is_etw_active()`), also reclaims all entries older than `no_etw_ttl`
+    /// so `ProcessCache` never leaks memory without `ProcessStop` notifications.
     pub fn gc_exited(&self, grace: Duration) -> usize {
         let now = Instant::now();
+        let etw_active = self.is_etw_active();
+        let ttl = self.no_etw_ttl;
         let mut removed_keys = Vec::new();
-        self.records.retain(|key, info| match info.exited_at {
-            Some(exited_at) if now.saturating_duration_since(exited_at) >= grace => {
+        self.records.retain(|key, rec| {
+            let expired_by_exit = rec
+                .info
+                .exited_at
+                .is_some_and(|exited_at| now.saturating_duration_since(exited_at) >= grace);
+            let expired_by_ttl = !etw_active && now.saturating_duration_since(rec.cached_at) >= ttl;
+            if expired_by_exit || expired_by_ttl {
                 removed_keys.push(*key);
                 false
+            } else {
+                true
             }
-            _ => true,
         });
 
         for key in &removed_keys {
-            let mut empty_history = false;
-            if let Some(mut times) = self.pid_history.get_mut(&key.pid) {
-                times.retain(|&ct| ct != key.create_time);
-                empty_history = times.is_empty();
-            }
-            if empty_history {
-                self.pid_history.remove(&key.pid);
-            }
-            let stale_active = self
-                .active_pid
-                .get(&key.pid)
-                .map(|ct| *ct == key.create_time)
-                .unwrap_or(false);
-            if stale_active {
-                self.active_pid.remove(&key.pid);
-            }
+            self.prune_secondary_indices_for_key(*key);
         }
 
         removed_keys.len()
@@ -746,6 +899,33 @@ mod win_etw {
         } else {
             0
         }
+    }
+
+    /// Lightweight query returning only the creation FILETIME (`OpenProcess` + `GetProcessTimes`)
+    /// for `pid`, used in non-ETW mode to verify cached PIDs have not been reused.
+    pub fn query_process_create_time(pid: u32) -> Option<u64> {
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()? };
+        let _guard = HandleGuard(handle);
+
+        let mut create_ft = FILETIME::default();
+        let mut exit_ft = FILETIME::default();
+        let mut kernel_ft = FILETIME::default();
+        let mut user_ft = FILETIME::default();
+        let ok = unsafe {
+            GetProcessTimes(
+                handle,
+                &mut create_ft,
+                &mut exit_ft,
+                &mut kernel_ft,
+                &mut user_ft,
+            )
+            .is_ok()
+        };
+        if !ok {
+            return None;
+        }
+        let ct = filetime_to_u64(create_ft);
+        (ct != 0).then_some(ct)
     }
 
     /// Queries symlink-expanded full Win32 image path, creation FILETIME, and ParentPID for `pid`.
@@ -1093,6 +1273,7 @@ mod win_etw {
 
     /// Manages a real-time ETW consumer session for `Microsoft-Windows-Kernel-Process`.
     pub struct EtwProcessMonitor {
+        cache: Arc<ProcessCache>,
         session_wide: Vec<u16>,
         trace_handle: PROCESSTRACE_HANDLE,
         worker: Option<JoinHandle<()>>,
@@ -1151,6 +1332,7 @@ mod win_etw {
                 ));
             }
 
+            let cache_for_monitor = Arc::clone(&cache);
             let ctx_ptr = Arc::into_raw(Arc::new(EtwContext { cache, matcher }));
             let mut open_name = session_wide.clone();
             let mut logfile = EVENT_TRACE_LOGFILEW::default();
@@ -1169,6 +1351,10 @@ mod win_etw {
                 return Err(anyhow!("OpenTraceW failed for ETW session '{SESSION_NAME}'"));
             }
 
+            // Mark ETW active before spawning the consumer thread so a rapid ProcessTrace exit
+            // can cleanly flip `etw_active` back to `false` without racing with this store.
+            cache_for_monitor.set_etw_active(true);
+
             let ctx_addr = ctx_ptr as usize;
             let worker = thread::Builder::new()
                 .name("l3-etw-process-cache".to_owned())
@@ -1178,12 +1364,15 @@ mod win_etw {
                     if res != ERROR_SUCCESS {
                         debug!("ETW ProcessTrace exited with WIN32_ERROR({})", res.0);
                     }
-                    // Reclaim the Arc passed via EVENT_TRACE_LOGFILEW.Context once callbacks cease.
+                    // Reclaim the Arc passed via EVENT_TRACE_LOGFILEW.Context once callbacks cease,
+                    // and degrade ProcessCache to verified short-TTL mode if ETW ended unexpectedly.
                     unsafe {
-                        let _ = Arc::from_raw(ctx_addr as *const EtwContext);
+                        let ctx = Arc::from_raw(ctx_addr as *const EtwContext);
+                        ctx.cache.set_etw_active(false);
                     }
                 })
                 .map_err(|err| {
+                    cache_for_monitor.set_etw_active(false);
                     unsafe {
                         let _ = CloseTrace(trace_handle);
                         let _ = Arc::from_raw(ctx_ptr);
@@ -1194,6 +1383,7 @@ mod win_etw {
 
             info!("L3 ETW process cache active (session='{SESSION_NAME}')");
             Ok(Self {
+                cache: cache_for_monitor,
                 session_wide,
                 trace_handle,
                 worker: Some(worker),
@@ -1204,6 +1394,7 @@ mod win_etw {
             if self.worker.is_none() {
                 return;
             }
+            self.cache.set_etw_active(false);
             stop_session_by_name(&self.session_wide);
             unsafe {
                 let _ = CloseTrace(self.trace_handle);
@@ -1225,8 +1416,8 @@ mod win_etw {
 
 #[cfg(windows)]
 pub use win_etw::{
-    hydrate_from_snapshot, query_process_image_path_and_time, query_process_metadata,
-    EtwProcessMonitor,
+    hydrate_from_snapshot, query_process_create_time, query_process_image_path_and_time,
+    query_process_metadata, EtwProcessMonitor,
 };
 
 #[cfg(test)]
@@ -1253,6 +1444,7 @@ mod tests {
     #[test]
     fn composite_key_preserves_exited_parent_across_pid_reuse() {
         let cache = ProcessCache::new();
+        cache.set_etw_active(true);
         let matcher = RuleMatcher::from_config_with_self_pid(
             9999,
             RuleSetConfig {
@@ -1342,6 +1534,7 @@ mod tests {
     #[test]
     fn delayed_process_stop_does_not_mark_reused_pid_exited_and_gc_prunes_history() {
         let cache = ProcessCache::new();
+        cache.set_etw_active(true);
         cache.record_etw_start(ProcessInfo::new(
             500,
             100,
@@ -1377,6 +1570,85 @@ mod tests {
         assert_eq!(cache.gc_exited(Duration::ZERO), 1);
         assert!(cache.get_any(500).is_none());
         assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn non_etw_verified_lookup_evicts_on_pid_reuse_and_expiry() {
+        let cache = ProcessCache::with_no_etw_ttl(Duration::from_millis(50));
+        assert!(!cache.is_etw_active());
+
+        cache.upsert_ephemeral(ProcessInfo::new(
+            4200,
+            4,
+            1000,
+            r"D:\EnvA\curl.exe".to_owned(),
+        ));
+
+        // Matching live create_time hits within TTL.
+        let hit = cache.get_verified_for_non_etw(4200, |_| Some(1000));
+        assert!(hit.is_some());
+        assert_eq!(hit.unwrap().exe_name_lower, "curl.exe");
+
+        // PID reused by clash-verge.exe (create_time=2000) inside TTL window -> immediate miss + evict.
+        assert!(cache.get_verified_for_non_etw(4200, |_| Some(2000)).is_none());
+        assert!(cache.is_empty());
+        assert_eq!(cache.stats().active_pids, 0);
+
+        // Re-insert and verify TTL expiration also misses and evicts.
+        cache.upsert_ephemeral(ProcessInfo::new(
+            4200,
+            4,
+            2000,
+            r"C:\Proxy\clash-verge.exe".to_owned(),
+        ));
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(cache.get_verified_for_non_etw(4200, |_| Some(2000)).is_none());
+        assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn non_etw_gc_reclaims_unexited_entries_after_ttl_without_mark_exited() {
+        let cache = ProcessCache::with_no_etw_ttl(Duration::from_millis(30));
+        cache.upsert_ephemeral(ProcessInfo::new(
+            1111,
+            4,
+            1000,
+            r"C:\Apps\a.exe".to_owned(),
+        ));
+        cache.upsert_ephemeral(ProcessInfo::new(
+            2222,
+            4,
+            2000,
+            r"C:\Apps\b.exe".to_owned(),
+        ));
+        assert_eq!(cache.len(), 2);
+
+        // Never call mark_exited(); wait past TTL and run gc_exited with a long exit grace.
+        std::thread::sleep(Duration::from_millis(45));
+        let removed = cache.gc_exited(Duration::from_secs(60));
+        assert_eq!(removed, 2);
+        assert!(cache.is_empty());
+        assert_eq!(cache.stats().active_pids, 0);
+        assert!(cache.get_any(1111).is_none());
+        assert!(cache.get_any(2222).is_none());
+    }
+
+    #[test]
+    fn upsert_ephemeral_ignores_zero_create_time_and_replaces_prior_incarnation() {
+        let cache = ProcessCache::new();
+        cache.upsert_ephemeral(ProcessInfo::new(3000, 4, 0, r"C:\Apps\unknown.exe".to_owned()));
+        assert!(cache.is_empty());
+
+        cache.upsert_ephemeral(ProcessInfo::new(3000, 4, 1000, r"C:\Apps\old.exe".to_owned()));
+        cache.upsert_ephemeral(ProcessInfo::new(3000, 4, 2000, r"C:\Apps\new.exe".to_owned()));
+        assert_eq!(cache.len(), 1);
+        assert!(cache
+            .get_by_key(ProcessKey {
+                pid: 3000,
+                create_time: 1000
+            })
+            .is_none());
+        assert_eq!(cache.get_active(3000).unwrap().create_time, 2000);
     }
 
     #[test]
