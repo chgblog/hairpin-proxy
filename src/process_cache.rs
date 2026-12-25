@@ -91,6 +91,19 @@ pub fn normalize_windows_path(raw: &str) -> String {
     }
 }
 
+/// Returns `true` if an already-normalized Windows path refers to a UNC share (`\\server\share`),
+/// Win32 device namespace (`\\.\...`), or NT network redirector path (`\Device\Mup\...` /
+/// `\Device\LanmanRedirector\...`), where synchronous `std::fs::canonicalize` could block on SMB I/O.
+pub(crate) fn is_unc_or_network_path(normalized: &str) -> bool {
+    normalized.starts_with(r"\\")
+        || normalized
+            .get(..12)
+            .is_some_and(|p| p.eq_ignore_ascii_case(r"\device\mup\"))
+        || normalized
+            .get(..25)
+            .is_some_and(|p| p.eq_ignore_ascii_case(r"\device\lanmanredirector\"))
+}
+
 /// Expands symlinks, NTFS directory junctions, and `subst` virtual drives when the path
 /// (or its nearest existing ancestor directory) exists on disk, then normalizes it (strips
 /// `\\?\` and unifies separators to `\`).
@@ -98,17 +111,21 @@ pub fn normalize_windows_path(raw: &str) -> String {
 /// Walking up to the nearest existing ancestor directory ensures rules targeting not-yet-created
 /// files under a symlinked directory (e.g. `D:\LinkDir\venv\Scripts\python.exe`) canonicalize to
 /// the same real path prefix that running processes will later resolve to.
+/// Skips synchronous `std::fs::canonicalize` on UNC / network redirector paths to avoid SMB stalls.
 /// Falls back cleanly to [`normalize_windows_path`] when no existing ancestor can be resolved.
 pub fn canonicalize_windows_path(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return String::new();
     }
+    let normalized = normalize_windows_path(trimmed);
+    if is_unc_or_network_path(&normalized) {
+        return normalized;
+    }
     if looks_like_filesystem_path(trimmed) {
         if let Some(resolved) = canonicalize_existing_or_ancestor(Path::new(trimmed)) {
             return resolved;
         }
-        let normalized = normalize_windows_path(trimmed);
         // Only retry with the normalized form on Windows when stripping a verbatim prefix
         // (`\\?\` / `//?/`) can unlock Win32 `/` -> `\` translation (e.g. `\\?\C:/LinkDir/...`),
         // avoiding redundant filesystem or SMB timeout walks on normal paths.
@@ -119,7 +136,7 @@ pub fn canonicalize_windows_path(raw: &str) -> String {
         }
         return normalized;
     }
-    normalize_windows_path(trimmed)
+    normalized
 }
 
 fn has_extended_prefix(s: &str) -> bool {
@@ -906,6 +923,21 @@ fn is_dos_or_unc_path(path: &str) -> bool {
             && bytes[2] == b'\\')
 }
 
+/// Converts a kernel MUP UNC path (`\Device\Mup\server\share\app.exe`) directly to a Win32
+/// UNC path (`\\server\share\app.exe`) without triggering a DOS device cache miss/refresh.
+#[cfg(any(windows, test))]
+pub(crate) fn nt_mup_path_to_unc(nt_path: &str) -> Option<String> {
+    let prefix = nt_path.get(..12)?;
+    if !prefix.eq_ignore_ascii_case(r"\device\mup\") {
+        return None;
+    }
+    let rest = &nt_path[12..];
+    if rest.is_empty() || rest.starts_with(';') || rest.starts_with('\\') {
+        return None;
+    }
+    Some(format!(r"\\{rest}"))
+}
+
 /// Maps an NT device path (e.g. `\Device\HarddiskVolume3\Windows\System32\curl.exe`)
 /// to a Win32 drive path (`C:\Windows\System32\curl.exe`) using pre-sorted `(device, drive_letter)` pairs.
 #[cfg(any(windows, test))]
@@ -975,9 +1007,9 @@ where
 #[cfg(windows)]
 mod win_etw {
     use super::{
-        canonicalize_windows_path, match_dos_device_mapping, parse_raw_process_start,
-        parse_raw_process_stop, resolve_etw_start_metadata, sort_processes_parent_first,
-        ProcessCache, ProcessInfo,
+        canonicalize_windows_path, match_dos_device_mapping, normalize_windows_path,
+        nt_mup_path_to_unc, parse_raw_process_start, parse_raw_process_stop,
+        resolve_etw_start_metadata, sort_processes_parent_first, ProcessCache, ProcessInfo,
     };
     use crate::process::RuleMatcher;
     use anyhow::{anyhow, Context, Result};
@@ -1155,13 +1187,16 @@ mod win_etw {
         (ct != 0).then_some(ct)
     }
 
-    /// Queries symlink-expanded full Win32 image path, creation FILETIME, and ParentPID for `pid`.
-    pub fn query_process_metadata(pid: u32) -> Option<(String, u64, u32)> {
+    fn query_process_metadata_inner(pid: u32, canonicalize: bool) -> Option<(String, u64, u32)> {
         let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()? };
         let _guard = HandleGuard(handle);
 
         let raw_path = query_full_image_name(handle)?;
-        let canonical_path = canonicalize_windows_path(&raw_path);
+        let path = if canonicalize {
+            canonicalize_windows_path(&raw_path)
+        } else {
+            normalize_windows_path(&raw_path)
+        };
 
         let mut create_ft = FILETIME::default();
         let mut exit_ft = FILETIME::default();
@@ -1184,7 +1219,20 @@ mod win_etw {
         };
 
         let ppid = query_parent_pid(handle);
-        Some((canonical_path, create_time, ppid))
+        Some((path, create_time, ppid))
+    }
+
+    /// Queries symlink-expanded full Win32 image path, creation FILETIME, and ParentPID for `pid`.
+    pub fn query_process_metadata(pid: u32) -> Option<(String, u64, u32)> {
+        query_process_metadata_inner(pid, true)
+    }
+
+    /// Queries full Win32 image path (normalized in memory without synchronous `std::fs::canonicalize`
+    /// disk/network I/O), creation FILETIME, and ParentPID for `pid`.
+    /// Used inside the single-threaded ETW `ProcessTrace` callback so slow disks or mapped/UNC
+    /// network shares cannot stall event consumption and cause kernel buffer drops.
+    fn query_process_metadata_no_io(pid: u32) -> Option<(String, u64, u32)> {
+        query_process_metadata_inner(pid, false)
     }
 
     /// Queries symlink-expanded full Win32 image path and creation FILETIME for `pid`.
@@ -1223,11 +1271,14 @@ mod win_etw {
     }
 
     /// Converts an NT device path (e.g. `\Device\HarddiskVolume3\Windows\System32\curl.exe`)
-    /// from ETW `ImageName` into a Win32 drive path (`C:\Windows\System32\curl.exe`).
+    /// from ETW `ImageName` into a Win32 drive path (`C:\Windows\System32\curl.exe`) or UNC path.
     /// Caches DOS device mappings in memory and refreshes at most once per cooldown on miss.
     fn nt_device_path_to_dos_path(nt_path: &str) -> String {
         if !nt_path.starts_with('\\') || nt_path.starts_with(r"\\") {
             return nt_path.to_owned();
+        }
+        if let Some(unc) = nt_mup_path_to_unc(nt_path) {
+            return unc;
         }
         let cache = DOS_DEVICE_CACHE.get_or_init(|| {
             RwLock::new(DosDeviceCacheState {
@@ -1415,6 +1466,8 @@ mod win_etw {
         // ClientContext = 2 requests system FILETIME timestamps matching GetProcessTimes.
         props.Wnode.ClientContext = 2;
         props.LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
+        // Explicitly request 1s flush interval (ETW minimum; matches Windows real-time default).
+        props.FlushTimer = 1;
         props.LoggerNameOffset = size_of::<EVENT_TRACE_PROPERTIES>() as u32;
         buf
     }
@@ -1471,10 +1524,15 @@ mod win_etw {
                     .or_else(|| raw_fallback.map(|r| r.ppid))
                     .unwrap_or(0);
 
+                // Never call synchronous `std::fs::canonicalize` (CreateFileW + GetFinalPathNameByHandleW)
+                // inside the single-threaded ETW consumer callback: slow disks, sleeping USB drives,
+                // mapped network drives, or UNC shares would stall `ProcessTrace` and cause kernel
+                // buffer drops. Kernel-provided `ImageName` and `QueryFullProcessImageNameW` already
+                // carry the resolved image section path, so pure in-memory normalization suffices here.
                 let etw_image_path = tdh_read_string(record, PROP_IMAGE_NAME).and_then(|raw_img| {
                     let dos_path = nt_device_path_to_dos_path(&raw_img);
-                    let canonical = canonicalize_windows_path(&dos_path);
-                    (!canonical.is_empty()).then_some(canonical)
+                    let normalized = normalize_windows_path(&dos_path);
+                    (!normalized.is_empty()).then_some(normalized)
                 });
 
                 let Some((path, create_time, ppid)) = resolve_etw_start_metadata(
@@ -1482,7 +1540,7 @@ mod win_etw {
                     etw_create_time,
                     etw_ppid,
                     etw_image_path,
-                    query_process_metadata,
+                    query_process_metadata_no_io,
                 ) else {
                     return;
                 };
@@ -1652,6 +1710,25 @@ mod win_etw {
             self.shutdown();
         }
     }
+
+    #[cfg(test)]
+    mod win_tests {
+        use super::*;
+
+        #[test]
+        fn alloc_trace_properties_sets_realtime_mode_and_flush_timer() {
+            let session_wide = encode_wide_nul(SESSION_NAME);
+            let buf = alloc_trace_properties(&session_wide);
+            let props = unsafe { &*(buf.as_ptr() as *const EVENT_TRACE_PROPERTIES) };
+            assert_eq!(props.LogFileMode, EVENT_TRACE_REAL_TIME_MODE);
+            assert_eq!(props.FlushTimer, 1);
+            assert_eq!(props.Wnode.ClientContext, 2);
+            assert_eq!(
+                props.LoggerNameOffset,
+                size_of::<EVENT_TRACE_PROPERTIES>() as u32
+            );
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -1683,6 +1760,62 @@ mod tests {
         assert!(has_extended_prefix("//?/C:/Tools/app.exe"));
         assert!(!has_extended_prefix(r"C:\Tools\app.exe"));
         assert!(!has_extended_prefix("中文"));
+    }
+
+    #[test]
+    fn unc_and_network_paths_skip_canonicalize_and_convert_mup() {
+        assert!(is_unc_or_network_path(r"\\fileserver\share\app.exe"));
+        assert!(is_unc_or_network_path(
+            &normalize_windows_path("//fileserver/share/app.exe")
+        ));
+        assert!(is_unc_or_network_path(&normalize_windows_path(
+            r"\\?\UNC\fileserver\share\app.exe"
+        )));
+        assert!(is_unc_or_network_path(
+            r"\Device\Mup\fileserver\share\app.exe"
+        ));
+        assert!(is_unc_or_network_path(
+            r"\Device\LanmanRedirector\fileserver\share\app.exe"
+        ));
+        assert!(!is_unc_or_network_path(r"C:\Apps\app.exe"));
+        assert!(!is_unc_or_network_path(&normalize_windows_path(
+            r"\\?\C:\Apps\app.exe"
+        )));
+        assert!(!is_unc_or_network_path(r"\tmp\app"));
+
+        // Must return immediately without touching SMB / network I/O for unreachable UNC hosts.
+        assert_eq!(
+            canonicalize_windows_path(r"\\nonexistent-unc-host.invalid\share\tools\app.exe"),
+            r"\\nonexistent-unc-host.invalid\share\tools\app.exe"
+        );
+        assert_eq!(
+            canonicalize_windows_path("//nonexistent-unc-host.invalid/share/tools/app.exe"),
+            r"\\nonexistent-unc-host.invalid\share\tools\app.exe"
+        );
+        assert_eq!(
+            canonicalize_windows_path(
+                r"\\?\UNC\nonexistent-unc-host.invalid\share\tools\app.exe"
+            ),
+            r"\\nonexistent-unc-host.invalid\share\tools\app.exe"
+        );
+
+        assert_eq!(
+            nt_mup_path_to_unc(r"\Device\Mup\fileserver\tools\python.exe"),
+            Some(r"\\fileserver\tools\python.exe".to_owned())
+        );
+        assert_eq!(
+            nt_mup_path_to_unc(r"\device\mup\fileserver\tools\python.exe"),
+            Some(r"\\fileserver\tools\python.exe".to_owned())
+        );
+        assert_eq!(
+            nt_mup_path_to_unc(r"\Device\Mup\;LanmanRedirector\;Z:0000\server\share\app.exe"),
+            None
+        );
+        assert_eq!(nt_mup_path_to_unc(r"\Device\Mup\"), None);
+        assert_eq!(
+            nt_mup_path_to_unc(r"\Device\HarddiskVolume3\Windows\System32\curl.exe"),
+            None
+        );
     }
 
     #[test]
