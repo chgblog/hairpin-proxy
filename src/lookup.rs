@@ -17,6 +17,8 @@ pub struct LookupConfig {
     pub max_queue_len: usize,
     pub max_batch: usize,
     pub max_retries: u8,
+    /// Backoff delay before retrying a transient L2 socket-table miss via `Condvar::wait_timeout`.
+    pub retry_backoff: Duration,
     pub max_pending_age: Duration,
 }
 
@@ -28,6 +30,7 @@ impl LookupConfig {
             max_queue_len: 2048,
             max_batch: 512,
             max_retries: 1,
+            retry_backoff: Duration::from_millis(2),
             max_pending_age: Duration::from_millis(200),
         }
     }
@@ -44,6 +47,12 @@ pub struct LookupRequest {
     pub remote_port: u16,
     pub enqueued_at: Instant,
     pub retries: u8,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DelayedRetry {
+    retry_after: Instant,
+    req: LookupRequest,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -389,21 +398,59 @@ fn worker_loop<P, W>(
     let mut fallback_pid_cache: HashMap<u32, bool> = HashMap::with_capacity(64);
     let mut resolved: Vec<LookupOutcome> = Vec::with_capacity(cfg.max_batch);
     let mut retry_items: Vec<LookupRequest> = Vec::new();
+    let mut delayed_retries: VecDeque<DelayedRetry> = VecDeque::new();
 
     loop {
         batch.clear();
+
+        // Drain any due delayed retries first so aged requests are not starved by fresh bursts.
+        let now = Instant::now();
+        while batch.len() < cfg.max_batch {
+            match delayed_retries.front() {
+                Some(front) if front.retry_after <= now => {
+                    batch.push(delayed_retries.pop_front().unwrap().req);
+                }
+                _ => break,
+            }
+        }
+
         {
-            let mut pending = shared
-                .cv
-                .wait_while(shared.pending.lock().unwrap(), |p| {
-                    p.queue.is_empty() && !p.shutdown
-                })
-                .unwrap();
+            let mut pending = shared.pending.lock().unwrap();
+            loop {
+                if pending.shutdown {
+                    break;
+                }
+                if !pending.queue.is_empty() && batch.len() < cfg.max_batch {
+                    let take_n = pending.queue.len().min(cfg.max_batch - batch.len());
+                    batch.extend(pending.queue.drain(..take_n));
+                }
+                if !batch.is_empty() {
+                    break;
+                }
+
+                if let Some(front) = delayed_retries.front() {
+                    let now = Instant::now();
+                    if front.retry_after <= now {
+                        while batch.len() < cfg.max_batch {
+                            match delayed_retries.front() {
+                                Some(f) if f.retry_after <= now => {
+                                    batch.push(delayed_retries.pop_front().unwrap().req);
+                                }
+                                _ => break,
+                            }
+                        }
+                        break;
+                    }
+                    let wait_dur = front.retry_after.saturating_duration_since(now);
+                    let (guard, _) = shared.cv.wait_timeout(pending, wait_dur).unwrap();
+                    pending = guard;
+                } else {
+                    pending = shared.cv.wait(pending).unwrap();
+                }
+            }
             if pending.shutdown {
                 break;
             }
-            let take_n = pending.queue.len().min(cfg.max_batch);
-            batch.extend(pending.queue.drain(..take_n));
         }
 
         let mut need_tcp = false;
@@ -464,7 +511,12 @@ fn worker_loop<P, W>(
             };
 
             let Some(owner) = owner else {
-                if req.retries < cfg.max_retries {
+                let fits_pending_budget = req
+                    .enqueued_at
+                    .elapsed()
+                    .saturating_add(cfg.retry_backoff)
+                    < cfg.max_pending_age;
+                if req.retries < cfg.max_retries && fits_pending_budget {
                     req.retries += 1;
                     shared.stats.retries.fetch_add(1, Ordering::Relaxed);
                     retry_items.push(req);
@@ -512,15 +564,16 @@ fn worker_loop<P, W>(
         }
 
         if !retry_items.is_empty() {
-            // Brief yield so kernel table visibility can catch up without introducing 15ms timer sleeps.
-            thread::yield_now();
-            let mut pending = shared.pending.lock().unwrap();
-            if pending.shutdown {
-                break;
-            }
-            // Retry items already hold driver slots (bounded by pool capacity), so never drop them.
+            // Schedule delayed retries in the worker-local queue with an explicit backoff so:
+            // 1. Kernel socket tables have time to catch up without spinning CPU via `yield_now`.
+            // 2. `pending.queue` only holds immediately runnable work, so newly arriving requests
+            //    or `shutdown()` wake `cv.wait_timeout` immediately without waiting for retry backoff.
+            let retry_after = Instant::now() + cfg.retry_backoff;
             for item in retry_items.drain(..) {
-                pending.queue.push_back(item);
+                delayed_retries.push_back(DelayedRetry {
+                    retry_after,
+                    req: item,
+                });
             }
         }
     }
@@ -1429,5 +1482,224 @@ mod tests {
         done_rx
             .recv_timeout(Duration::from_secs(10))
             .expect("CoalescedLookupEngine::shutdown deadlocked (lost Condvar wakeup)");
+    }
+
+    #[test]
+    fn retry_backoff_delays_transient_miss_and_avoids_spin() {
+        let local_ip = Ipv4Addr::new(192, 168, 1, 10);
+        let remote_ip = Ipv4Addr::new(93, 184, 216, 34);
+        let tcp_calls = Arc::new(AtomicUsize::new(0));
+
+        let mut paths = HashMap::new();
+        paths.insert(4001, "C:\\Apps\\curl.exe".to_owned());
+
+        // Miss twice, then appear on the 3rd snapshot.
+        let provider = MockProvider {
+            tcp_calls: Arc::clone(&tcp_calls),
+            udp_calls: Arc::new(AtomicUsize::new(0)),
+            path_calls: Arc::new(AtomicUsize::new(0)),
+            gate: None,
+            tcp_rows_by_call: vec![
+                vec![],
+                vec![],
+                vec![(local_ip, 56000, remote_ip, 443, 4001, 0)],
+            ],
+            udp_rows: vec![],
+            paths,
+        };
+
+        let matcher = Arc::new(RuleMatcher::with_self_pid(
+            9999,
+            vec!["curl.exe".into()],
+            vec![],
+        ));
+        let process_cache = Arc::new(ProcessCache::new());
+        let cfg = LookupConfig {
+            max_retries: 2,
+            retry_backoff: Duration::from_millis(20),
+            max_pending_age: Duration::from_secs(2),
+            ..LookupConfig::new(18080, 4)
+        };
+        let mut engine =
+            CoalescedLookupEngine::spawn(cfg, matcher, process_cache, provider, || {}).unwrap();
+
+        let started = Instant::now();
+        assert!(engine.enqueue(LookupRequest {
+            slot_id: 21,
+            generation: 1,
+            proto: Proto::Tcp,
+            local_ip,
+            local_port: 56000,
+            remote_ip,
+            remote_port: 443,
+            enqueued_at: started,
+            retries: 0,
+        }));
+
+        let outcomes = wait_for_outcomes(&engine, 1);
+        let elapsed = started.elapsed();
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(
+            outcomes[0].decision,
+            ResolveDecision::Proxy {
+                proxy_port: 18080 + (56000 % 4)
+            }
+        );
+        assert_eq!(tcp_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(engine.stats().retries, 2);
+        // Two 20ms backoffs must elapse rather than spinning immediately via yield_now.
+        assert!(
+            elapsed >= Duration::from_millis(30),
+            "expected >= 30ms across two 20ms backoffs, got {elapsed:?}"
+        );
+        engine.shutdown();
+    }
+
+    #[test]
+    fn delayed_retry_does_not_block_fresh_arrivals_or_shutdown() {
+        let local_ip = Ipv4Addr::new(192, 168, 1, 10);
+        let remote_ip = Ipv4Addr::new(93, 184, 216, 34);
+        let tcp_calls = Arc::new(AtomicUsize::new(0));
+
+        let mut paths = HashMap::new();
+        paths.insert(4001, "C:\\Apps\\curl.exe".to_owned());
+
+        // Port 56100 misses (enters delayed_retries); port 56101 hits immediately.
+        let provider = MockProvider {
+            tcp_calls: Arc::clone(&tcp_calls),
+            udp_calls: Arc::new(AtomicUsize::new(0)),
+            path_calls: Arc::new(AtomicUsize::new(0)),
+            gate: None,
+            tcp_rows_by_call: vec![vec![(local_ip, 56101, remote_ip, 443, 4001, 0)]],
+            udp_rows: vec![],
+            paths,
+        };
+
+        let matcher = Arc::new(RuleMatcher::with_self_pid(
+            9999,
+            vec!["curl.exe".into()],
+            vec![],
+        ));
+        let process_cache = Arc::new(ProcessCache::new());
+        let cfg = LookupConfig {
+            max_retries: 1,
+            retry_backoff: Duration::from_millis(400),
+            max_pending_age: Duration::from_secs(2),
+            ..LookupConfig::new(18080, 4)
+        };
+        let mut engine =
+            CoalescedLookupEngine::spawn(cfg, matcher, process_cache, provider, || {}).unwrap();
+
+        // Enqueue the missing flow first so the worker enters `cv.wait_timeout(400ms)`.
+        assert!(engine.enqueue(LookupRequest {
+            slot_id: 30,
+            generation: 1,
+            proto: Proto::Tcp,
+            local_ip,
+            local_port: 56100,
+            remote_ip,
+            remote_port: 443,
+            enqueued_at: Instant::now(),
+            retries: 0,
+        }));
+
+        let wait_deadline = Instant::now() + Duration::from_secs(1);
+        while tcp_calls.load(Ordering::SeqCst) == 0 && Instant::now() < wait_deadline {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(tcp_calls.load(Ordering::SeqCst), 1);
+
+        // Enqueue a fresh flow while slot 30 is sleeping in `delayed_retries`: it must wake
+        // `cv.wait_timeout` immediately and resolve well before the 400ms retry backoff expires.
+        let fresh_start = Instant::now();
+        assert!(engine.enqueue(LookupRequest {
+            slot_id: 31,
+            generation: 2,
+            proto: Proto::Tcp,
+            local_ip,
+            local_port: 56101,
+            remote_ip,
+            remote_port: 443,
+            enqueued_at: fresh_start,
+            retries: 0,
+        }));
+
+        let outcomes = wait_for_outcomes(&engine, 1);
+        let fresh_elapsed = fresh_start.elapsed();
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(outcomes[0].slot_id, 31);
+        assert_eq!(
+            outcomes[0].decision,
+            ResolveDecision::Proxy {
+                proxy_port: 18080 + (56101 % 4)
+            }
+        );
+        assert!(
+            fresh_elapsed < Duration::from_millis(250),
+            "fresh arrival was stalled by delayed retry backoff: {fresh_elapsed:?}"
+        );
+        // Slot 30 was NOT prematurely retried while resolving slot 31.
+        assert_eq!(tcp_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(engine.stats().retries, 1);
+
+        // Shutdown must also wake `cv.wait_timeout` immediately without waiting for slot 30's backoff.
+        let shutdown_start = Instant::now();
+        engine.shutdown();
+        let shutdown_elapsed = shutdown_start.elapsed();
+        assert!(
+            shutdown_elapsed < Duration::from_millis(250),
+            "shutdown was stalled by delayed retry backoff: {shutdown_elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn transient_miss_skips_retry_when_backoff_would_exceed_max_pending_age() {
+        let local_ip = Ipv4Addr::new(192, 168, 1, 10);
+        let remote_ip = Ipv4Addr::new(93, 184, 216, 34);
+        let tcp_calls = Arc::new(AtomicUsize::new(0));
+
+        let provider = MockProvider {
+            tcp_calls: Arc::clone(&tcp_calls),
+            udp_calls: Arc::new(AtomicUsize::new(0)),
+            path_calls: Arc::new(AtomicUsize::new(0)),
+            gate: None,
+            tcp_rows_by_call: vec![vec![]],
+            udp_rows: vec![],
+            paths: HashMap::new(),
+        };
+
+        let matcher = Arc::new(RuleMatcher::with_self_pid(
+            9999,
+            vec!["curl.exe".into()],
+            vec![],
+        ));
+        let process_cache = Arc::new(ProcessCache::new());
+        let cfg = LookupConfig {
+            max_retries: 2,
+            retry_backoff: Duration::from_millis(100),
+            max_pending_age: Duration::from_millis(50),
+            ..LookupConfig::new(18080, 4)
+        };
+        let mut engine =
+            CoalescedLookupEngine::spawn(cfg, matcher, process_cache, provider, || {}).unwrap();
+
+        assert!(engine.enqueue(LookupRequest {
+            slot_id: 40,
+            generation: 1,
+            proto: Proto::Tcp,
+            local_ip,
+            local_port: 56200,
+            remote_ip,
+            remote_port: 443,
+            enqueued_at: Instant::now(),
+            retries: 0,
+        }));
+
+        let outcomes = wait_for_outcomes(&engine, 1);
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(outcomes[0].decision, ResolveDecision::Bypass);
+        assert_eq!(tcp_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(engine.stats().retries, 0);
+        engine.shutdown();
     }
 }
