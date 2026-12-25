@@ -87,10 +87,13 @@ async def worker(
 async def monitor_memory(proc_name: str, deadline: float, samples: list[tuple[float, float]]) -> None:
     t0 = time.perf_counter()
     while time.perf_counter() < deadline:
-        kb_list = sample_windows_process_mem_kb(proc_name)
+        kb_list = await asyncio.to_thread(sample_windows_process_mem_kb, proc_name)
         if kb_list:
             samples.append((time.perf_counter() - t0, sum(kb_list) / 1024.0))
-        await asyncio.sleep(2.0)
+        remaining = deadline - time.perf_counter()
+        if remaining <= 0:
+            break
+        await asyncio.sleep(min(2.0, remaining))
 
 
 async def run_stress(args: argparse.Namespace) -> int:
@@ -118,15 +121,20 @@ async def run_stress(args: argparse.Namespace) -> int:
     t_start = time.perf_counter()
     deadline = t_start + args.duration
 
-    tasks = [
+    worker_tasks = [
         asyncio.create_task(worker(host, port, req, deadline, args.timeout, latencies_ms, counters))
         for _ in range(args.concurrency)
     ]
-    if args.monitor_proc:
-        tasks.append(asyncio.create_task(monitor_memory(args.monitor_proc, deadline, mem_samples)))
+    monitor_task = (
+        asyncio.create_task(monitor_memory(args.monitor_proc, deadline, mem_samples))
+        if args.monitor_proc
+        else None
+    )
 
-    await asyncio.gather(*tasks)
+    await asyncio.gather(*worker_tasks)
     elapsed = max(time.perf_counter() - t_start, 1e-6)
+    if monitor_task is not None:
+        await monitor_task
 
     total = counters["ok"] + counters["errors"] + counters["bad_resp"]
     qps = counters["ok"] / elapsed
