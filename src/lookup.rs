@@ -98,12 +98,16 @@ impl LookupStats {
     }
 }
 
+struct PendingState {
+    queue: VecDeque<LookupRequest>,
+    shutdown: bool,
+}
+
 struct LookupShared {
-    pending: Mutex<VecDeque<LookupRequest>>,
+    pending: Mutex<PendingState>,
     cv: Condvar,
     ready: Mutex<VecDeque<LookupOutcome>>,
     has_ready: AtomicBool,
-    shutdown: AtomicBool,
     stats: LookupStats,
 }
 
@@ -135,11 +139,13 @@ impl CoalescedLookupEngine {
         W: Fn() + Send + 'static,
     {
         let shared = Arc::new(LookupShared {
-            pending: Mutex::new(VecDeque::with_capacity(cfg.max_batch)),
+            pending: Mutex::new(PendingState {
+                queue: VecDeque::with_capacity(cfg.max_batch),
+                shutdown: false,
+            }),
             cv: Condvar::new(),
             ready: Mutex::new(VecDeque::with_capacity(cfg.max_batch)),
             has_ready: AtomicBool::new(false),
-            shutdown: AtomicBool::new(false),
             stats: LookupStats::default(),
         });
 
@@ -161,20 +167,23 @@ impl CoalescedLookupEngine {
     /// Non-blocking submission from the packet hot path.
     /// Returns `false` if the queue is full or shutting down (caller should fail-open).
     pub fn enqueue(&self, req: LookupRequest) -> bool {
-        if self.shared.shutdown.load(Ordering::Acquire) {
-            return false;
-        }
-        let mut q = self.shared.pending.lock().unwrap();
-        if q.len() >= self.max_queue_len || self.shared.shutdown.load(Ordering::Acquire) {
-            self.shared
-                .stats
-                .fail_open_drops
-                .fetch_add(1, Ordering::Relaxed);
-            return false;
-        }
-        let was_empty = q.is_empty();
-        q.push_back(req);
-        self.shared.stats.submitted.fetch_add(1, Ordering::Relaxed);
+        let was_empty = {
+            let mut pending = self.shared.pending.lock().unwrap();
+            if pending.shutdown {
+                return false;
+            }
+            if pending.queue.len() >= self.max_queue_len {
+                self.shared
+                    .stats
+                    .fail_open_drops
+                    .fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+            let was_empty = pending.queue.is_empty();
+            pending.queue.push_back(req);
+            self.shared.stats.submitted.fetch_add(1, Ordering::Relaxed);
+            was_empty
+        };
         if was_empty {
             self.shared.cv.notify_one();
         }
@@ -204,7 +213,14 @@ impl CoalescedLookupEngine {
     }
 
     pub fn shutdown(&mut self) {
-        self.shared.shutdown.store(true, Ordering::Release);
+        {
+            let mut pending = self
+                .shared
+                .pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            pending.shutdown = true;
+        }
         self.shared.cv.notify_all();
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
@@ -377,15 +393,17 @@ fn worker_loop<P, W>(
     loop {
         batch.clear();
         {
-            let mut q = shared.pending.lock().unwrap();
-            while q.is_empty() && !shared.shutdown.load(Ordering::Acquire) {
-                q = shared.cv.wait(q).unwrap();
-            }
-            if shared.shutdown.load(Ordering::Acquire) {
+            let mut pending = shared
+                .cv
+                .wait_while(shared.pending.lock().unwrap(), |p| {
+                    p.queue.is_empty() && !p.shutdown
+                })
+                .unwrap();
+            if pending.shutdown {
                 break;
             }
-            let take_n = q.len().min(cfg.max_batch);
-            batch.extend(q.drain(..take_n));
+            let take_n = pending.queue.len().min(cfg.max_batch);
+            batch.extend(pending.queue.drain(..take_n));
         }
 
         let mut need_tcp = false;
@@ -494,15 +512,15 @@ fn worker_loop<P, W>(
         }
 
         if !retry_items.is_empty() {
-            if shared.shutdown.load(Ordering::Acquire) {
-                break;
-            }
             // Brief yield so kernel table visibility can catch up without introducing 15ms timer sleeps.
             thread::yield_now();
-            let mut q = shared.pending.lock().unwrap();
+            let mut pending = shared.pending.lock().unwrap();
+            if pending.shutdown {
+                break;
+            }
             // Retry items already hold driver slots (bounded by pool capacity), so never drop them.
             for item in retry_items.drain(..) {
-                q.push_back(item);
+                pending.queue.push_back(item);
             }
         }
     }
@@ -1340,5 +1358,76 @@ mod tests {
         assert_eq!(tcp_calls.load(Ordering::SeqCst), 0);
         assert_eq!(udp_calls.load(Ordering::SeqCst), 0);
         engine.shutdown();
+    }
+
+    #[test]
+    fn repeated_immediate_shutdown_never_deadlocks() {
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            for _ in 0..64 {
+                let provider = MockProvider {
+                    tcp_calls: Arc::new(AtomicUsize::new(0)),
+                    udp_calls: Arc::new(AtomicUsize::new(0)),
+                    path_calls: Arc::new(AtomicUsize::new(0)),
+                    gate: None,
+                    tcp_rows_by_call: vec![],
+                    udp_rows: vec![],
+                    paths: HashMap::new(),
+                };
+                let matcher = Arc::new(RuleMatcher::with_self_pid(9999, vec![], vec![]));
+                let process_cache = Arc::new(ProcessCache::new());
+                let mut engine = CoalescedLookupEngine::spawn(
+                    LookupConfig::new(18080, 4),
+                    matcher,
+                    process_cache,
+                    provider,
+                    || {},
+                )
+                .unwrap();
+                // Immediately shut down while worker may be entering Condvar::wait
+                engine.shutdown();
+            }
+
+            // Also verify shutdown is idempotent and cleanly rejects subsequent enqueues.
+            let provider = MockProvider {
+                tcp_calls: Arc::new(AtomicUsize::new(0)),
+                udp_calls: Arc::new(AtomicUsize::new(0)),
+                path_calls: Arc::new(AtomicUsize::new(0)),
+                gate: None,
+                tcp_rows_by_call: vec![],
+                udp_rows: vec![],
+                paths: HashMap::new(),
+            };
+            let matcher = Arc::new(RuleMatcher::with_self_pid(9999, vec![], vec![]));
+            let process_cache = Arc::new(ProcessCache::new());
+            let mut engine = CoalescedLookupEngine::spawn(
+                LookupConfig::new(18080, 4),
+                matcher,
+                process_cache,
+                provider,
+                || {},
+            )
+            .unwrap();
+            engine.shutdown();
+            engine.shutdown();
+            assert!(!engine.enqueue(LookupRequest {
+                slot_id: 0,
+                generation: 1,
+                proto: Proto::Tcp,
+                local_ip: Ipv4Addr::new(192, 168, 1, 10),
+                local_port: 40000,
+                remote_ip: Ipv4Addr::new(93, 184, 216, 34),
+                remote_port: 443,
+                enqueued_at: Instant::now(),
+                retries: 0,
+            }));
+            assert_eq!(engine.stats().fail_open_drops, 0);
+
+            let _ = done_tx.send(());
+        });
+
+        done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("CoalescedLookupEngine::shutdown deadlocked (lost Condvar wakeup)");
     }
 }
