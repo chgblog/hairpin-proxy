@@ -572,6 +572,19 @@ mod win_adapters {
         Vec::new()
     }
 
+    /// Returns all local unicast IPv4 addresses currently assigned to Windows interfaces.
+    pub fn list_local_ipv4_addrs() -> Vec<Ipv4Addr> {
+        let mut addrs = Vec::new();
+        for meta in query_ip_helper_adapters() {
+            for ip in meta.ipv4_addrs {
+                if !ip.is_unspecified() && !addrs.contains(&ip) {
+                    addrs.push(ip);
+                }
+            }
+        }
+        addrs
+    }
+
     /// Enumerates all WinpkFilter TCP/IP bound adapters and correlates each with IP Helper metadata
     /// by `{GUID}` (falling back to non-zero MAC address).
     pub fn enumerate_adapters(driver: &Ndisapi) -> Result<Vec<AdapterDescriptor>> {
@@ -801,7 +814,7 @@ mod win_adapters {
 }
 
 #[cfg(windows)]
-pub use win_adapters::{enumerate_adapters, NetworkChangeMonitor};
+pub use win_adapters::{enumerate_adapters, list_local_ipv4_addrs, NetworkChangeMonitor};
 
 #[cfg(test)]
 mod tests {

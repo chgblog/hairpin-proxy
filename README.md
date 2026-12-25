@@ -14,8 +14,8 @@
 - **无锁热路径 L1 NAT 表（含 Bypass 负缓存）**：基于 `DashMap` + 原子时间戳，热路径仅持共享读锁；区分未 accept、活跃、关闭宽限期（Grace Period）与短 TTL Bypass 负缓存，避免尾部 `FIN-ACK` / `RST` 丢失、短时间端口复用错配以及未代理流重复穿透查表。
 - **L2 异步合并查表（Deferred + Coalesced Lookup）**：热路径遇到未知首包时通过线程本地 `PendingSlotPool` 零拷贝暂存（带 `generation` 防 ABA）并立即返回，绝不阻塞包循环；后台独立解析线程将并发涌入的多个请求合并为单次 `GetExtendedTcpTable(TCP_TABLE_OWNER_MODULE_ALL)` / `GetExtendedUdpTable(UDP_TABLE_OWNER_MODULE)` 快照拉取（带 `liCreateTimestamp` 时间戳与 8 字节对齐复用缓冲区），命中 L3 缓存直接 O(1) 读取预计算规则并回注，满载或超时自动 Fail-Open 放行。
 - **L3 ETW 实时进程元数据缓存与启动预计算**：启动时通过 `CreateToolhelp32Snapshot` 按父先于子拓扑顺序预热并预计算运行中进程，订阅 `Microsoft-Windows-Kernel-Process` ETW 会话（基于 TDH 解析 `ProcessStart` / `ProcessStop` 及短命进程 `ImageName` 回退），主表 `ProcessMap` 以 **`(PID, ProcessCreationTime)`** 为复合主键，配合符号链接/Junction 展开与规范小写路径、连接时间戳消歧及 60s 退出宽限期 GC，彻底避免高频短命进程 PID 复用导致的规则错配；新进程启动即跑规则引擎并将预计算结果直接缓存在 `ProcessMap` 中。
-- **多优先级规则引擎**：
-  1. **强制排除名单（最高优先级）**：强制排除自身 PID、系统进程（0/4）、用户配置的本地代理客户端 PID（`--exclude-pid`）以及 `--exclude-exe` / `--exclude-dir` / `--exclude-tree`，防止代理死循环。
+- **多优先级规则引擎与上游端口自动防回环**：
+  1. **强制排除名单（最高优先级）**：强制排除自身 PID、系统进程（0/4）、**根据本机 `--upstream` 端口自动反查的代理监听进程及其子进程**（兼容 IPv4 与 IPv6 双栈 `[::]:port`，每 2 秒动态刷新以应对代理晚启动/重启，可用 `--no-auto-exclude-upstream` 关闭），并与用户手动指定的 `--exclude-pid` / `--exclude-exe` / `--exclude-dir` / `--exclude-tree` 取并集共存，彻底防止代理死循环。
   2. **精确绝对路径**：如 `D:\EnvA\python.exe` 与 `D:\EnvB\python.exe` 完全隔离（支持符号链接展开对齐）。
   3. **目录前缀 / Glob 通配符**：支持 `--match-dir`、末尾 `\` 目录前缀以及路径感知 Glob（单段 `*`/`?` 不跨 `\`，跨目录 `**` 如 `D:\WorkTools\**`）。
   4. **进程树继承**：父进程命中代理规则时，沿 `ParentPID` 链在 O(1) 预计算阶段自动继承给子进程（默认开启，可用 `--no-inherit-children` 关闭，或使用 `--match-tree` / `--exclude-tree` 精细控制）。
@@ -45,15 +45,13 @@
 # 1. 查看所有 TCP/IP 网卡及其类型、IPv4、Metric、[default]/[auto] 标记（可选）
 .\target\release\hairpin-proxy.exe --list-adapters
 
-# 2. 零配置自动挂载所有活跃物理 IPv4 网卡（支持有线/Wi-Fi 热切换）
+# 2. 零配置自动挂载活跃物理网卡 + 自动根据上游端口(1080)反查并排除代理进程防回环
 .\target\release\hairpin-proxy.exe `
   --upstream 127.0.0.1:1080 `
   --match-exe "D:\EnvA\python.exe" `
-  --match-exe "D:\WorkTools\**" `
-  --exclude-pid 12345 `
-  --exclude-exe clash-verge.exe
+  --match-exe "D:\WorkTools\**"
 
-# 3. 按目录 + 进程树代理（IDE 及其所有子进程），并排除本地代理客户端防止回环
+# 3. 按目录 + 进程树代理（IDE 及其所有子进程），同时叠加手动排除规则（如代理 GUI / 兄弟进程）
 .\target\release\hairpin-proxy.exe `
   --upstream 127.0.0.1:1080 `
   --match-dir "D:\WorkTools" `
@@ -87,6 +85,7 @@ python scripts/stress_test.py --url http://<目标IP>:<端口>/ --concurrency 12
 - [x] Tokio 多端口分片监听 + 上游 SOCKS5 TCP CONNECT
 - [x] L2 异步合并查表（Deferred + Coalesced `GetExtendedTcpTable` / `GetExtendedUdpTable`）
 - [x] L3 ETW (`Microsoft-Windows-Kernel-Process`) 进程元数据缓存（`(PID, CreateTime)` 主键、符号链接展开、启动预计算与进程树继承）
+- [x] 上游代理端口自动反查与动态排除（兼容 IPv4/IPv6 双栈监听与子进程树防回环，保留手动排除规则并集共存）
 - [ ] UDP 透明发夹重定向与 SOCKS5 `UDP ASSOCIATE`
 - [ ] WinpkFilter Fast I/O 共享内存通道 + 内核静态过滤表前置分流
 - [ ] Named Pipe 控制面与独立 GUI/CLI 前端

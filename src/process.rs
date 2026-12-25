@@ -2,7 +2,8 @@ use crate::process_cache::{
     canonicalize_windows_path, extract_exe_name, normalize_windows_path, ProcessInfo,
 };
 use std::collections::{HashMap, HashSet};
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
+use std::sync::{Arc, RwLock};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Proto {
@@ -16,6 +17,64 @@ pub struct SocketOwner {
     pub pid: u32,
     /// Socket creation FILETIME (100ns ticks since 1601-01-01), or 0 when unavailable.
     pub create_time: u64,
+}
+
+/// A local TCP listening socket discovered from IPv4 or IPv6 IP Helper tables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TcpListenerEntry {
+    pub local_ip: IpAddr,
+    pub local_port: u16,
+    pub pid: u32,
+}
+
+/// Returns `true` if `upstream_ip` refers to this machine (loopback, wildcard, or a local NIC IPv4).
+/// Remote LAN/WAN upstream proxies return `false` so we never misattribute a local process on the same port.
+pub fn is_local_upstream_ipv4(upstream_ip: Ipv4Addr, local_ipv4s: &[Ipv4Addr]) -> bool {
+    upstream_ip.is_loopback() || upstream_ip.is_unspecified() || local_ipv4s.contains(&upstream_ip)
+}
+
+/// Checks whether a listening socket (IPv4 or IPv6 dual-stack) can serve TCP connections to `upstream`.
+pub fn listener_matches_upstream_v4(listener: &TcpListenerEntry, upstream: SocketAddrV4) -> bool {
+    if listener.local_port != upstream.port() {
+        return false;
+    }
+    let target_ip = *upstream.ip();
+    match listener.local_ip {
+        IpAddr::V4(v4) => v4 == target_ip || v4.is_unspecified(),
+        IpAddr::V6(v6) => {
+            if v6.is_unspecified() {
+                // Windows dual-stack `[::]:port` sockets accept IPv4 connections to 127.0.0.1 and local NICs.
+                return true;
+            }
+            if v6.is_loopback() && target_ip.is_loopback() {
+                return true;
+            }
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return mapped == target_ip || mapped.is_unspecified();
+            }
+            false
+        }
+    }
+}
+
+/// Resolves deduplicated, sorted PIDs listening on a local `upstream` address from IPv4 + IPv6 listener entries.
+pub fn match_upstream_listener_pids(
+    upstream: SocketAddrV4,
+    local_ipv4s: &[Ipv4Addr],
+    listeners: &[TcpListenerEntry],
+) -> Vec<u32> {
+    if !is_local_upstream_ipv4(*upstream.ip(), local_ipv4s) {
+        return Vec::new();
+    }
+    let mut pids: Vec<u32> = listeners
+        .iter()
+        .filter(|entry| entry.pid != 0 && entry.pid != 4)
+        .filter(|entry| listener_matches_upstream_v4(entry, upstream))
+        .map(|entry| entry.pid)
+        .collect();
+    pids.sort_unstable();
+    pids.dedup();
+    pids
 }
 
 #[derive(Debug, Default)]
@@ -149,11 +208,11 @@ pub trait ProcessTableProvider: Send + 'static {
 /// Which rule tier produced a [`PrecomputedDecision`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RuleMatchReason {
-    /// Highest priority: self PID, System (0/4), or user-configured `--exclude-pid`.
+    /// Highest priority: self PID, System (0/4), `--exclude-pid`, or auto-discovered upstream proxy PID.
     ForcedExcludePid,
     /// Matched `--exclude-exe` or `--exclude-dir`.
     ExcludeRule,
-    /// Matched `--exclude-tree` on self or an ancestor.
+    /// Matched `--exclude-tree` or inherited exclusion from an auto-excluded upstream proxy process.
     ExcludeTreeInherited,
     /// Tier 1: exact normalized absolute path (e.g. `D:\EnvA\python.exe`).
     ExactPath,
@@ -462,6 +521,9 @@ impl Default for RuleSetConfig {
 pub struct RuleMatcher {
     self_pid: u32,
     exclude_pids: HashSet<u32>,
+    /// Dynamically discovered PIDs listening on the local `--upstream` proxy port.
+    /// Combined as a union with manual `--exclude-*` rules and automatically propagated to children.
+    auto_exclude_pids: Arc<RwLock<HashSet<u32>>>,
     include_exact: Vec<ProcessRule>,
     include_dir_or_glob: Vec<ProcessRule>,
     include_exe_name: Vec<ProcessRule>,
@@ -545,6 +607,7 @@ impl RuleMatcher {
         Self {
             self_pid,
             exclude_pids,
+            auto_exclude_pids: Arc::new(RwLock::new(HashSet::new())),
             include_exact,
             include_dir_or_glob,
             include_exe_name,
@@ -555,16 +618,62 @@ impl RuleMatcher {
         }
     }
 
+    /// Replaces the dynamically discovered upstream proxy listener PIDs.
+    /// Returns `true` if the effective PID set changed.
+    pub fn set_auto_excluded_pids<I>(&self, pids: I) -> bool
+    where
+        I: IntoIterator<Item = u32>,
+    {
+        let next: HashSet<u32> = pids
+            .into_iter()
+            .filter(|&pid| pid != 0 && pid != 4 && pid != self.self_pid)
+            .collect();
+        let mut guard = self.auto_exclude_pids.write().unwrap();
+        if *guard == next {
+            return false;
+        }
+        *guard = next;
+        true
+    }
+
+    /// Returns a sorted snapshot of the currently auto-excluded upstream proxy PIDs.
+    pub fn auto_excluded_pids(&self) -> Vec<u32> {
+        let mut pids: Vec<u32> = self
+            .auto_exclude_pids
+            .read()
+            .map(|s| s.iter().copied().collect())
+            .unwrap_or_default();
+        pids.sort_unstable();
+        pids
+    }
+
+    /// Returns `true` if `pid` was dynamically discovered as a local upstream proxy listener.
+    pub fn is_auto_excluded_pid(&self, pid: u32) -> bool {
+        self.auto_exclude_pids
+            .read()
+            .map(|s| s.contains(&pid))
+            .unwrap_or(false)
+    }
+
     /// Returns `true` if `pid` is in the highest-priority forced exclusion list
-    /// (self PID, System Idle 0, System 4, or user-configured `--exclude-pid`).
+    /// (self PID, System Idle 0, System 4, user-configured `--exclude-pid`, or auto-excluded upstream PID).
     pub fn is_forced_excluded_pid(&self, pid: u32) -> bool {
-        pid == self.self_pid || pid == 0 || pid == 4 || self.exclude_pids.contains(&pid)
+        pid == self.self_pid
+            || pid == 0
+            || pid == 4
+            || self.exclude_pids.contains(&pid)
+            || self.is_auto_excluded_pid(pid)
     }
 
     pub fn has_any_rules(&self) -> bool {
         self.has_include_rules()
             || !self.exclude_rules.is_empty()
             || !self.exclude_tree_rules.is_empty()
+            || !self
+                .auto_exclude_pids
+                .read()
+                .map(|s| s.is_empty())
+                .unwrap_or(true)
     }
 
     pub fn has_include_rules(&self) -> bool {
@@ -578,6 +687,11 @@ impl RuleMatcher {
         self.inherit_children
             || !self.include_tree_rules.is_empty()
             || !self.exclude_tree_rules.is_empty()
+            || !self
+                .auto_exclude_pids
+                .read()
+                .map(|s| s.is_empty())
+                .unwrap_or(true)
     }
 
     fn match_direct_include(&self, info: &ProcessInfo) -> Option<RuleMatchReason> {
@@ -597,7 +711,8 @@ impl RuleMatcher {
     ///
     /// Priority order:
     /// 0. Forced exclusion list (highest priority): self PID, System (0/4), `--exclude-pid`,
-    ///    `--exclude-exe` / `--exclude-dir`, and `--exclude-tree` (direct or inherited) -> Bypass
+    ///    auto-discovered upstream proxy PID (and its child tree), `--exclude-exe` / `--exclude-dir`,
+    ///    and `--exclude-tree` (direct or inherited) -> Bypass
     /// 1. Exact absolute path (`ExactPath`) -> Proxy
     /// 2. Directory prefix / Glob (`DirPrefix` / `Glob` / `ExeName`) -> Proxy
     /// 3. Direct `--match-tree` or inherited proxy decision along `ParentPID` chain -> Proxy
@@ -610,8 +725,9 @@ impl RuleMatcher {
         let inherited_exclude = parent_decision.is_some_and(|p| p.propagate_exclude);
         let inherited_proxy = parent_decision.is_some_and(|p| p.propagate_proxy);
 
+        let self_auto_excluded = self.is_auto_excluded_pid(info.pid);
         let self_exclude_tree = self.exclude_tree_rules.iter().any(|r| r.matches(info));
-        let propagate_exclude = inherited_exclude || self_exclude_tree;
+        let propagate_exclude = inherited_exclude || self_exclude_tree || self_auto_excluded;
 
         let self_include_direct = self.match_direct_include(info);
         let self_include_tree = self.include_tree_rules.iter().any(|r| r.matches(info));
@@ -729,6 +845,133 @@ impl RuleMatcher {
         let info = ProcessInfo::new_canonical(pid, 0, 0, path);
         self.evaluate_with_parent(&info, None).should_proxy
     }
+}
+
+/// Queries both IPv4 and IPv6 TCP LISTEN tables on Windows to find PIDs serving a local `upstream` proxy.
+#[cfg(windows)]
+pub fn query_upstream_listener_pids(upstream: SocketAddrV4, local_ipv4s: &[Ipv4Addr]) -> Vec<u32> {
+    use std::mem::{offset_of, size_of};
+    use std::net::Ipv6Addr;
+    use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
+    use windows::Win32::NetworkManagement::IpHelper::{
+        GetExtendedTcpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID, MIB_TCPROW_OWNER_PID,
+        MIB_TCPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER,
+    };
+    use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6};
+
+    if !is_local_upstream_ipv4(*upstream.ip(), local_ipv4s) {
+        return Vec::new();
+    }
+
+    let mut listeners = Vec::new();
+
+    // 1. IPv4 TCP listeners (`AF_INET` + `TCP_TABLE_OWNER_PID_LISTENER`)
+    {
+        let header_off = offset_of!(MIB_TCPTABLE_OWNER_PID, table);
+        let mut buf: Vec<u32> = vec![0u32; 4096];
+        for _ in 0..4 {
+            let mut cap = (buf.len() * size_of::<u32>()) as u32;
+            let status = unsafe {
+                GetExtendedTcpTable(
+                    Some(buf.as_mut_ptr().cast()),
+                    &mut cap,
+                    false,
+                    AF_INET.0 as u32,
+                    TCP_TABLE_OWNER_PID_LISTENER,
+                    0,
+                )
+            };
+            if status == ERROR_INSUFFICIENT_BUFFER.0 {
+                let needed_bytes = (cap as usize)
+                    .max(buf.len() * size_of::<u32>() * 2)
+                    .saturating_add(4096);
+                buf.resize(needed_bytes.div_ceil(size_of::<u32>()), 0);
+                continue;
+            }
+            if status != NO_ERROR.0 {
+                break;
+            }
+            let byte_len = (cap as usize).min(buf.len() * size_of::<u32>());
+            if byte_len >= header_off {
+                let num_entries = buf[0] as usize;
+                let max_rows = (byte_len - header_off) / size_of::<MIB_TCPROW_OWNER_PID>();
+                let count = num_entries.min(max_rows);
+                let rows = unsafe {
+                    let rows_ptr = buf
+                        .as_ptr()
+                        .cast::<u8>()
+                        .add(header_off)
+                        .cast::<MIB_TCPROW_OWNER_PID>();
+                    std::slice::from_raw_parts(rows_ptr, count)
+                };
+                for row in rows {
+                    let local_ip = IpAddr::V4(Ipv4Addr::from(row.dwLocalAddr.to_ne_bytes()));
+                    let local_port = u16::from_be(row.dwLocalPort as u16);
+                    listeners.push(TcpListenerEntry {
+                        local_ip,
+                        local_port,
+                        pid: row.dwOwningPid,
+                    });
+                }
+            }
+            break;
+        }
+    }
+
+    // 2. IPv6 / dual-stack TCP listeners (`AF_INET6` + `TCP_TABLE_OWNER_PID_LISTENER`)
+    {
+        let header_off = offset_of!(MIB_TCP6TABLE_OWNER_PID, table);
+        let mut buf: Vec<u32> = vec![0u32; 4096];
+        for _ in 0..4 {
+            let mut cap = (buf.len() * size_of::<u32>()) as u32;
+            let status = unsafe {
+                GetExtendedTcpTable(
+                    Some(buf.as_mut_ptr().cast()),
+                    &mut cap,
+                    false,
+                    AF_INET6.0 as u32,
+                    TCP_TABLE_OWNER_PID_LISTENER,
+                    0,
+                )
+            };
+            if status == ERROR_INSUFFICIENT_BUFFER.0 {
+                let needed_bytes = (cap as usize)
+                    .max(buf.len() * size_of::<u32>() * 2)
+                    .saturating_add(4096);
+                buf.resize(needed_bytes.div_ceil(size_of::<u32>()), 0);
+                continue;
+            }
+            if status != NO_ERROR.0 {
+                break;
+            }
+            let byte_len = (cap as usize).min(buf.len() * size_of::<u32>());
+            if byte_len >= header_off {
+                let num_entries = buf[0] as usize;
+                let max_rows = (byte_len - header_off) / size_of::<MIB_TCP6ROW_OWNER_PID>();
+                let count = num_entries.min(max_rows);
+                let rows = unsafe {
+                    let rows_ptr = buf
+                        .as_ptr()
+                        .cast::<u8>()
+                        .add(header_off)
+                        .cast::<MIB_TCP6ROW_OWNER_PID>();
+                    std::slice::from_raw_parts(rows_ptr, count)
+                };
+                for row in rows {
+                    let local_ip = IpAddr::V6(Ipv6Addr::from(row.ucLocalAddr));
+                    let local_port = u16::from_be(row.dwLocalPort as u16);
+                    listeners.push(TcpListenerEntry {
+                        local_ip,
+                        local_port,
+                        pid: row.dwOwningPid,
+                    });
+                }
+            }
+            break;
+        }
+    }
+
+    match_upstream_listener_pids(upstream, local_ipv4s, &listeners)
 }
 
 #[cfg(windows)]
@@ -1060,6 +1303,7 @@ impl ProcessTableProvider for WindowsProcessTableProvider {
 mod tests {
     use super::*;
     use crate::process_cache::{ProcessCache, MAX_TREE_DEPTH};
+    use std::net::Ipv6Addr;
 
     #[test]
     fn rule_types_exact_dir_glob_double_star_and_exe() {
@@ -1192,6 +1436,228 @@ mod tests {
             },
         );
         assert!(!matcher_excl_tree.should_proxy_lineage(300, &py_chain));
+    }
+
+    #[test]
+    fn upstream_listener_matching_handles_ipv4_ipv6_dual_stack_and_remote_upstream() {
+        let local_ips = vec![Ipv4Addr::new(192, 168, 1, 10)];
+        let listeners = vec![
+            // Exact IPv4 loopback
+            TcpListenerEntry {
+                local_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                local_port: 1080,
+                pid: 1001,
+            },
+            // IPv4 wildcard
+            TcpListenerEntry {
+                local_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                local_port: 7890,
+                pid: 2002,
+            },
+            // IPv6 dual-stack wildcard `[::]:7890` (typical Go/Rust proxy core on Windows)
+            TcpListenerEntry {
+                local_ip: IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+                local_port: 7890,
+                pid: 2003,
+            },
+            // IPv4-mapped IPv6 `[::ffff:127.0.0.1]:1081`
+            TcpListenerEntry {
+                local_ip: IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped()),
+                local_port: 1081,
+                pid: 3003,
+            },
+            // IPv6 loopback `[::1]:1082`
+            TcpListenerEntry {
+                local_ip: IpAddr::V6(Ipv6Addr::LOCALHOST),
+                local_port: 1082,
+                pid: 4004,
+            },
+            // Unrelated NIC IP on same port 1080
+            TcpListenerEntry {
+                local_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)),
+                local_port: 1080,
+                pid: 5005,
+            },
+            // System PID should be filtered out
+            TcpListenerEntry {
+                local_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                local_port: 7890,
+                pid: 4,
+            },
+        ];
+
+        assert_eq!(
+            match_upstream_listener_pids(
+                SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1080),
+                &local_ips,
+                &listeners
+            ),
+            vec![1001]
+        );
+        assert_eq!(
+            match_upstream_listener_pids(
+                SocketAddrV4::new(Ipv4Addr::LOCALHOST, 7890),
+                &local_ips,
+                &listeners
+            ),
+            vec![2002, 2003]
+        );
+        assert_eq!(
+            match_upstream_listener_pids(
+                SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1081),
+                &local_ips,
+                &listeners
+            ),
+            vec![3003]
+        );
+        assert_eq!(
+            match_upstream_listener_pids(
+                SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1082),
+                &local_ips,
+                &listeners
+            ),
+            vec![4004]
+        );
+        // Local LAN NIC IP matches wildcard IPv4/IPv6 listeners, but NOT `[::1]`
+        assert_eq!(
+            match_upstream_listener_pids(
+                SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 10), 7890),
+                &local_ips,
+                &listeners
+            ),
+            vec![2002, 2003]
+        );
+        assert!(match_upstream_listener_pids(
+            SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 10), 1082),
+            &local_ips,
+            &listeners
+        )
+        .is_empty());
+
+        // Remote LAN upstream must NEVER match local listeners on the same port
+        assert!(match_upstream_listener_pids(
+            SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 99), 7890),
+            &local_ips,
+            &listeners
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn auto_exclude_upstream_coexists_with_manual_rules_and_propagates_to_children() {
+        let matcher = RuleMatcher::from_config_with_self_pid(
+            9999,
+            RuleSetConfig {
+                include_dir: vec![r"D:\Apps".into()],
+                exclude_pid: vec![7000],
+                exclude_exe: vec!["clash-verge.exe".into()],
+                ..Default::default()
+            },
+        );
+        let cache = ProcessCache::new();
+        cache.upsert(ProcessInfo::new(
+            5000,
+            4,
+            100,
+            r"D:\Apps\mihomo.exe".to_owned(),
+        ));
+        cache.upsert(ProcessInfo::new(
+            5001,
+            5000,
+            200,
+            r"D:\Apps\v2ray-plugin.exe".to_owned(),
+        ));
+        cache.upsert(ProcessInfo::new(
+            6000,
+            4,
+            300,
+            r"D:\Apps\curl.exe".to_owned(),
+        ));
+        cache.upsert(ProcessInfo::new(
+            7000,
+            4,
+            350,
+            r"D:\Apps\manual_pid.exe".to_owned(),
+        ));
+        cache.upsert(ProcessInfo::new(
+            7001,
+            4,
+            360,
+            r"D:\Apps\clash-verge.exe".to_owned(),
+        ));
+
+        // Before auto-exclude discovers PID 5000, D:\Apps\mihomo.exe and its child would match include_dir.
+        cache.recompute_all(&matcher);
+        assert!(cache.get_active(5000).unwrap().decision.unwrap().should_proxy);
+        assert!(cache.get_active(5001).unwrap().decision.unwrap().should_proxy);
+        assert!(cache.get_active(6000).unwrap().decision.unwrap().should_proxy);
+        assert!(!cache.get_active(7000).unwrap().decision.unwrap().should_proxy);
+        assert!(!cache.get_active(7001).unwrap().decision.unwrap().should_proxy);
+
+        // Auto-discovery detects upstream listener PID 5000 (ignoring self PID 9999 & System 4).
+        assert!(matcher.set_auto_excluded_pids([5000, 9999, 4]));
+        assert!(!matcher.set_auto_excluded_pids([5000]));
+        assert_eq!(matcher.auto_excluded_pids(), vec![5000]);
+
+        cache.recompute_all(&matcher);
+        let dec_proxy = cache.get_active(5000).unwrap().decision.unwrap();
+        assert!(!dec_proxy.should_proxy);
+        assert_eq!(dec_proxy.reason, RuleMatchReason::ForcedExcludePid);
+        assert!(dec_proxy.propagate_exclude);
+
+        // Child plugin inherits exclusion from auto-excluded upstream PID 5000.
+        let dec_plugin = cache.get_active(5001).unwrap().decision.unwrap();
+        assert!(!dec_plugin.should_proxy);
+        assert_eq!(dec_plugin.reason, RuleMatchReason::ExcludeTreeInherited);
+
+        // Unrelated target app remains proxied; manual exclusions remain excluded.
+        assert!(cache.get_active(6000).unwrap().decision.unwrap().should_proxy);
+        assert!(!cache.get_active(7000).unwrap().decision.unwrap().should_proxy);
+        assert!(!cache.get_active(7001).unwrap().decision.unwrap().should_proxy);
+
+        // Upstream restarts with new PID 6000 -> old PID 5000 is released, new PID 6000 is excluded.
+        assert!(matcher.set_auto_excluded_pids([6000]));
+        cache.recompute_all(&matcher);
+        assert!(cache.get_active(5000).unwrap().decision.unwrap().should_proxy);
+        assert!(!cache.get_active(6000).unwrap().decision.unwrap().should_proxy);
+        // Manual exclusions are unaffected by dynamic upstream PID rotation.
+        assert!(!cache.get_active(7000).unwrap().decision.unwrap().should_proxy);
+        assert!(!cache.get_active(7001).unwrap().decision.unwrap().should_proxy);
+    }
+
+    #[test]
+    fn auto_exclude_upstream_enables_tree_exclusion_even_without_manual_rules() {
+        let matcher = RuleMatcher::from_config_with_self_pid(9999, RuleSetConfig::default());
+        assert!(!matcher.has_any_rules());
+
+        assert!(matcher.set_auto_excluded_pids([5000]));
+        assert!(matcher.has_any_rules());
+        assert!(matcher.needs_process_tree());
+
+        let cache = ProcessCache::new();
+        cache.upsert(ProcessInfo::new(
+            5000,
+            4,
+            100,
+            r"C:\Proxy\sing-box.exe".to_owned(),
+        ));
+        cache.upsert(ProcessInfo::new(
+            5001,
+            5000,
+            200,
+            r"C:\Proxy\plugin.exe".to_owned(),
+        ));
+        cache.upsert(ProcessInfo::new(
+            6000,
+            4,
+            300,
+            r"C:\Windows\System32\curl.exe".to_owned(),
+        ));
+        cache.recompute_all(&matcher);
+
+        assert!(!cache.get_active(5000).unwrap().decision.unwrap().should_proxy);
+        assert!(!cache.get_active(5001).unwrap().decision.unwrap().should_proxy);
+        assert!(cache.get_active(6000).unwrap().decision.unwrap().should_proxy);
     }
 
     #[test]

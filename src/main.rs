@@ -22,6 +22,9 @@ use std::sync::Arc;
 use std::time::Duration;
 use tracing::{info, warn};
 
+#[cfg(windows)]
+const UPSTREAM_EXCLUDE_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
+
 #[derive(Debug, Parser)]
 #[command(
     name = "hairpin-proxy",
@@ -77,6 +80,10 @@ struct Cli {
     #[arg(long = "exclude-tree")]
     exclude_tree: Vec<String>,
 
+    /// Disable automatic exclusion of the local --upstream listener process (and its children)
+    #[arg(long)]
+    no_auto_exclude_upstream: bool,
+
     /// Inherit --match-exe / --match-dir rules to child processes along ParentPID chain (enabled by default)
     #[arg(long)]
     inherit_children: bool,
@@ -92,6 +99,72 @@ struct Cli {
     /// Force attaching even if the adapter already has an active WinpkFilter mode
     #[arg(long)]
     force: bool,
+}
+
+#[cfg(windows)]
+fn format_excluded_pids(pids: &[u32], process_cache: &ProcessCache) -> String {
+    pids.iter()
+        .map(|&pid| {
+            let name = process_cache
+                .get_active(pid)
+                .map(|info| info.image_path)
+                .or_else(|| process_cache::query_process_metadata(pid).map(|(p, _, _)| p));
+            match name {
+                Some(path) => format!("{pid} ({path})"),
+                None => pid.to_string(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Resolves the local process(es) listening on `upstream` (IPv4 + IPv6 dual-stack) and updates
+/// `RuleMatcher`'s dynamic auto-exclusion set. Returns `true` if `upstream` is a local address
+/// that should continue to be monitored for restarts / late starts.
+#[cfg(windows)]
+fn refresh_upstream_auto_exclude(
+    upstream: SocketAddrV4,
+    matcher: &RuleMatcher,
+    process_cache: &ProcessCache,
+    is_initial: bool,
+) -> bool {
+    let local_ips = if upstream.ip().is_loopback() || upstream.ip().is_unspecified() {
+        Vec::new()
+    } else {
+        adapter::list_local_ipv4_addrs()
+    };
+
+    if !process::is_local_upstream_ipv4(*upstream.ip(), &local_ips) {
+        if is_initial {
+            info!(
+                "upstream {upstream} is non-local; skipping automatic upstream listener exclusion"
+            );
+        }
+        return false;
+    }
+
+    let pids = process::query_upstream_listener_pids(upstream, &local_ips);
+    let changed = matcher.set_auto_excluded_pids(pids.iter().copied());
+    if changed {
+        process_cache.recompute_all(matcher);
+        let effective = matcher.auto_excluded_pids();
+        if effective.is_empty() {
+            warn!(
+                "upstream {upstream} listener process exited or stopped listening; cleared auto-excluded upstream PIDs"
+            );
+        } else {
+            let summary = format_excluded_pids(&effective, process_cache);
+            info!(
+                "auto-excluded upstream proxy {upstream} listener process(es) and children: {summary}"
+            );
+        }
+    } else if is_initial && pids.is_empty() {
+        warn!(
+            "no local process is currently listening on upstream {upstream}; will keep watching and auto-exclude once it starts"
+        );
+    }
+
+    true
 }
 
 fn init_ansi_support() -> bool {
@@ -168,6 +241,20 @@ fn main() -> Result<()> {
             Ok(n) => info!("L3 process cache hydrated and precomputed for {n} running processes"),
             Err(err) => warn!("failed to hydrate initial process snapshot: {err:#}"),
         }
+
+        let watch_local_upstream = match (cli.upstream, cli.no_auto_exclude_upstream) {
+            (Some(upstream), false) => {
+                refresh_upstream_auto_exclude(upstream, &matcher, &process_cache, true)
+            }
+            (Some(upstream), true) => {
+                info!(
+                    "automatic upstream proxy exclusion for {upstream} disabled via --no-auto-exclude-upstream"
+                );
+                false
+            }
+            (None, _) => false,
+        };
+
         let etw_monitor = if cli.no_etw {
             info!("L3 ETW real-time process cache disabled via --no-etw");
             None
@@ -218,6 +305,32 @@ fn main() -> Result<()> {
                 }
             }
         });
+
+        if watch_local_upstream {
+            if let Some(upstream) = cli.upstream {
+                let matcher_up = Arc::clone(&matcher);
+                let cache_up = Arc::clone(&process_cache);
+                let running_up = Arc::clone(&running);
+                rt.spawn(async move {
+                    let mut ticker = tokio::time::interval_at(
+                        tokio::time::Instant::now() + UPSTREAM_EXCLUDE_REFRESH_INTERVAL,
+                        UPSTREAM_EXCLUDE_REFRESH_INTERVAL,
+                    );
+                    while running_up.load(Ordering::Relaxed) {
+                        ticker.tick().await;
+                        if !running_up.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let m = Arc::clone(&matcher_up);
+                        let c = Arc::clone(&cache_up);
+                        let _ = tokio::task::spawn_blocking(move || {
+                            refresh_upstream_auto_exclude(upstream, &m, &c, false);
+                        })
+                        .await;
+                    }
+                });
+            }
+        }
 
         let drv_cfg = driver::DriverConfig {
             adapter_selection: adapter::AdapterSelection::from_cli(cli.adapters),
