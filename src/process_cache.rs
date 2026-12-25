@@ -92,26 +92,96 @@ pub fn normalize_windows_path(raw: &str) -> String {
 }
 
 /// Expands symlinks, NTFS directory junctions, and `subst` virtual drives when the path
-/// exists on disk, then normalizes it (strips `\\?\` and unifies separators to `\`).
-/// Falls back cleanly to [`normalize_windows_path`] when the target is inaccessible or nonexistent.
+/// (or its nearest existing ancestor directory) exists on disk, then normalizes it (strips
+/// `\\?\` and unifies separators to `\`).
+///
+/// Walking up to the nearest existing ancestor directory ensures rules targeting not-yet-created
+/// files under a symlinked directory (e.g. `D:\LinkDir\venv\Scripts\python.exe`) canonicalize to
+/// the same real path prefix that running processes will later resolve to.
+/// Falls back cleanly to [`normalize_windows_path`] when no existing ancestor can be resolved.
 pub fn canonicalize_windows_path(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return String::new();
     }
     if looks_like_filesystem_path(trimmed) {
-        if let Ok(resolved) = std::fs::canonicalize(Path::new(trimmed)) {
-            return normalize_windows_path(&resolved.to_string_lossy());
+        if let Some(resolved) = canonicalize_existing_or_ancestor(Path::new(trimmed)) {
+            return resolved;
         }
         let normalized = normalize_windows_path(trimmed);
-        if normalized != trimmed {
-            if let Ok(resolved) = std::fs::canonicalize(Path::new(&normalized)) {
-                return normalize_windows_path(&resolved.to_string_lossy());
+        // Only retry with the normalized form on Windows when stripping a verbatim prefix
+        // (`\\?\` / `//?/`) can unlock Win32 `/` -> `\` translation (e.g. `\\?\C:/LinkDir/...`),
+        // avoiding redundant filesystem or SMB timeout walks on normal paths.
+        if cfg!(windows) && normalized != trimmed && has_extended_prefix(trimmed) {
+            if let Some(resolved) = canonicalize_existing_or_ancestor(Path::new(&normalized)) {
+                return resolved;
             }
         }
         return normalized;
     }
     normalize_windows_path(trimmed)
+}
+
+fn has_extended_prefix(s: &str) -> bool {
+    let mut chars = s.chars();
+    matches!(
+        (chars.next(), chars.next(), chars.next(), chars.next()),
+        (Some('\\' | '/'), Some('\\' | '/'), Some('?'), Some('\\' | '/'))
+    )
+}
+
+fn is_unrecoverable_canonicalize_err(err: &std::io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        // Stop walking immediately on unreachable network/SMB errors so an offline UNC rule
+        // does not incur repeated multi-second timeouts for every path segment.
+        matches!(
+            err.raw_os_error(),
+            Some(53 | 64 | 67 | 121 | 1231 | 1232 | 1326)
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = err;
+        false
+    }
+}
+
+fn canonicalize_existing_or_ancestor(path: &Path) -> Option<String> {
+    match std::fs::canonicalize(path) {
+        Ok(resolved) => return Some(normalize_windows_path(&resolved.to_string_lossy())),
+        Err(err) if is_unrecoverable_canonicalize_err(&err) => return None,
+        Err(_) => {}
+    }
+
+    let mut tail: Vec<&std::ffi::OsStr> = Vec::new();
+    let mut cur = path;
+    while let Some(name) = cur.file_name() {
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        if parent.as_os_str().is_empty() {
+            break;
+        }
+        tail.push(name);
+        match std::fs::canonicalize(parent) {
+            Ok(mut resolved) => {
+                // Only treat an existing ancestor as a base prefix if it is a directory;
+                // if it is a regular file (or symlink to a file), keep walking up.
+                if resolved.is_dir() {
+                    for component in tail.into_iter().rev() {
+                        resolved.push(component);
+                    }
+                    return Some(normalize_windows_path(&resolved.to_string_lossy()));
+                }
+            }
+            Err(err) if is_unrecoverable_canonicalize_err(&err) => return None,
+            Err(_) => {}
+        }
+        cur = parent;
+    }
+
+    None
 }
 
 fn looks_like_filesystem_path(s: &str) -> bool {
@@ -1609,6 +1679,10 @@ mod tests {
             extract_exe_name(r"c:\program files\app\curl.exe"),
             "curl.exe"
         );
+        assert!(has_extended_prefix(r"\\?\C:/Tools/app.exe"));
+        assert!(has_extended_prefix("//?/C:/Tools/app.exe"));
+        assert!(!has_extended_prefix(r"C:\Tools\app.exe"));
+        assert!(!has_extended_prefix("中文"));
     }
 
     #[test]
@@ -2129,6 +2203,85 @@ mod tests {
         let resolved_link = canonicalize_windows_path(&link_file.to_string_lossy());
         let resolved_real = canonicalize_windows_path(&real_file.to_string_lossy());
         assert_eq!(resolved_link, resolved_real);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn canonicalize_expands_symlink_ancestor_for_nonexistent_target() {
+        let base = std::env::temp_dir().join(format!(
+            "hairpin_proxy_symlink_ancestor_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let real_dir = base.join("real_dir");
+        let link_dir = base.join("link_dir");
+        std::fs::create_dir_all(&real_dir).unwrap();
+
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+        #[cfg(windows)]
+        if std::os::windows::fs::symlink_dir(&real_dir, &link_dir).is_err() {
+            // On Windows without Developer Mode or Administrator privileges, symlink_dir fails with
+            // ERROR_PRIVILEGE_NOT_HELD; skip symlink assertions rather than failing the test suite.
+            let _ = std::fs::remove_dir_all(&base);
+            return;
+        }
+
+        // 1. Single-level nonexistent file under a symlinked directory (e.g. D:\LinkDir\python.exe).
+        let link_exe = link_dir.join("python.exe");
+        let real_exe = real_dir.join("python.exe");
+        let before_single = canonicalize_windows_path(&link_exe.to_string_lossy());
+        std::fs::write(&real_exe, b"dummy").unwrap();
+        let after_single = canonicalize_windows_path(&link_exe.to_string_lossy());
+        assert_eq!(before_single, after_single);
+
+        // 2. Multi-level nonexistent nested path (e.g. newly created venv under D:\LinkDir).
+        let link_nested = link_dir.join("venv").join("Scripts").join("python.exe");
+        let real_nested = real_dir.join("venv").join("Scripts").join("python.exe");
+        let before_nested = canonicalize_windows_path(&link_nested.to_string_lossy());
+        std::fs::create_dir_all(real_nested.parent().unwrap()).unwrap();
+        std::fs::write(&real_nested, b"dummy").unwrap();
+        let after_nested = canonicalize_windows_path(&link_nested.to_string_lossy());
+        assert_eq!(before_nested, after_nested);
+
+        // 3. Regular file (or file symlink) in an intermediate segment must not be treated as a
+        //    directory prefix; canonicalization continues up to the enclosing real directory.
+        let other_file = base.join("other_target.txt");
+        std::fs::write(&other_file, b"other").unwrap();
+        let file_link = real_dir.join("not_a_dir");
+        #[cfg(unix)]
+        let file_link_ok = {
+            std::os::unix::fs::symlink(&other_file, &file_link).unwrap();
+            true
+        };
+        #[cfg(windows)]
+        let file_link_ok = std::os::windows::fs::symlink_file(&other_file, &file_link).is_ok();
+        if file_link_ok {
+            let under_file = link_dir.join("not_a_dir").join("python.exe");
+            let expected_under_real = format!(
+                r"{}\not_a_dir\python.exe",
+                canonicalize_windows_path(&real_dir.to_string_lossy())
+            );
+            assert_eq!(
+                canonicalize_windows_path(&under_file.to_string_lossy()),
+                expected_under_real
+            );
+        }
+
+        // 4. End-to-end ProcessRule match on Windows when target is created after rule parsing.
+        #[cfg(windows)]
+        {
+            use crate::process::ProcessRule;
+            let future_link = link_dir.join("future_venv").join("python.exe");
+            let future_real = real_dir.join("future_venv").join("python.exe");
+            let rule = ProcessRule::parse(&future_link.to_string_lossy()).unwrap();
+            std::fs::create_dir_all(future_real.parent().unwrap()).unwrap();
+            std::fs::write(&future_real, b"dummy").unwrap();
+            assert!(rule.matches_path_str(&future_real.to_string_lossy()));
+            assert!(rule.matches_path_str(&future_link.to_string_lossy()));
+        }
 
         let _ = std::fs::remove_dir_all(&base);
     }
