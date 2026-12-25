@@ -28,6 +28,9 @@ use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::System::Threading::{CreateEventW, ResetEvent, SetEvent, WaitForSingleObject};
 
 const BATCH_SIZE: usize = 64;
+/// Upper bound on consecutive NIC read batches before yielding back to the outer loop,
+/// preventing sustained traffic from starving outer-loop maintenance (e.g. fallback topology poll).
+const MAX_INNER_BATCHES: usize = 32;
 const PENDING_CAPACITY: usize = 2048;
 const PENDING_TIMEOUT: Duration = Duration::from_millis(200);
 const EXPIRED_SWEEP_INTERVAL: Duration = Duration::from_millis(25);
@@ -243,6 +246,48 @@ enum PacketAction {
     Deferred,
     /// Duplicate SYN for a flow already pending in L2; drop without re-enqueuing
     DropDuplicate,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InnerLoopExit {
+    /// NIC kernel queue drained (`read_packets_unsorted` returned 0).
+    Drained,
+    /// Yielded back to outer loop before the queue drained (batch budget reached or topology event);
+    /// caller should run outer-loop maintenance and skip `WaitForSingleObject` on the next round.
+    Yielded,
+    /// `running` became `false`; caller should stop the packet loop immediately.
+    Stopped,
+}
+
+fn drain_nic_batches<FRead, FNeedTopologyYield>(
+    running: &AtomicBool,
+    max_batches: usize,
+    mut process_next_batch: FRead,
+    mut needs_topology_yield: FNeedTopologyYield,
+) -> InnerLoopExit
+where
+    FRead: FnMut() -> usize,
+    FNeedTopologyYield: FnMut() -> bool,
+{
+    let budget = max_batches.max(1);
+    let mut batches = 0usize;
+
+    loop {
+        if !running.load(Ordering::Acquire) {
+            return InnerLoopExit::Stopped;
+        }
+        let read_n = process_next_batch();
+        if read_n == 0 {
+            return InnerLoopExit::Drained;
+        }
+        batches += 1;
+        if !running.load(Ordering::Acquire) {
+            return InnerLoopExit::Stopped;
+        }
+        if batches >= budget || needs_topology_yield() {
+            return InnerLoopExit::Yielded;
+        }
+    }
 }
 
 trait PacketFrame {
@@ -483,8 +528,9 @@ pub fn run_packet_loop(
     let mut debouncer = TopologyDebouncer::new(TOPOLOGY_DEBOUNCE, TOPOLOGY_MAX_DEFER);
     let mut last_fallback_poll = Instant::now();
     let mut warned_lso = false;
+    let mut has_more_packets = false;
 
-    while running.load(Ordering::Relaxed) {
+    while running.load(Ordering::Acquire) {
         if cfg.adapter_selection.is_auto() {
             let now = Instant::now();
             if topology_dirty.swap(false, Ordering::AcqRel) {
@@ -520,7 +566,14 @@ pub fn run_packet_loop(
             last_sweep = Instant::now();
         }
 
-        if !lookup.has_ready() && !topology_dirty.load(Ordering::Acquire) {
+        if guard.attached_count() == 0 {
+            has_more_packets = false;
+        }
+        if !running.load(Ordering::Acquire) {
+            break;
+        }
+
+        if !has_more_packets && !lookup.has_ready() && !topology_dirty.load(Ordering::Acquire) {
             let wait_ms = if guard.attached_count() == 0
                 && pool.in_flight_len() == 0
                 && !debouncer.is_pending()
@@ -531,7 +584,7 @@ pub fn run_packet_loop(
             };
             let _ = unsafe { WaitForSingleObject(event, wait_ms) };
         }
-        if !running.load(Ordering::Relaxed) {
+        if !running.load(Ordering::Acquire) {
             break;
         }
 
@@ -551,96 +604,107 @@ pub fn run_packet_loop(
         );
 
         if guard.attached_count() == 0 {
+            has_more_packets = false;
             continue;
         }
 
-        loop {
-            let to_read = IntermediateBufferArrayMut::new(packets.iter_mut());
-            let read_n = driver
-                .read_packets_unsorted::<BATCH_SIZE>(&to_read.into())
-                .unwrap_or(0);
-            if read_n == 0 {
-                break;
-            }
-
-            // Pass 1: classify & rewrite in place, or defer unknown SYN packets without blocking
-            for (pkt, action) in packets[..read_n]
-                .iter_mut()
-                .zip(actions[..read_n].iter_mut())
-            {
-                if !pkt
-                    .get_device_flags()
-                    .contains(DirectionFlags::PACKET_FLAG_ON_SEND)
-                {
-                    *action = PacketAction::ToMstcp;
-                    continue;
+        let exit = drain_nic_batches(
+            &running,
+            MAX_INNER_BATCHES,
+            || {
+                let to_read = IntermediateBufferArrayMut::new(packets.iter_mut());
+                let read_n = driver
+                    .read_packets_unsorted::<BATCH_SIZE>(&to_read.into())
+                    .unwrap_or(0);
+                if read_n == 0 {
+                    return 0;
                 }
 
-                *action = process_outbound_packet(
-                    pkt,
-                    &cfg,
-                    &nat,
-                    &lookup,
-                    &mut pool,
-                    &mut warned_lso,
-                );
-            }
-
-            // Pass 2: batch-reinject non-deferred packets into MSTCP or physical adapter
-            let mut to_mstcp: [Option<&IntermediateBuffer>; BATCH_SIZE] = [None; BATCH_SIZE];
-            let mut to_mstcp_n = 0usize;
-            let mut to_adapter: [Option<&IntermediateBuffer>; BATCH_SIZE] = [None; BATCH_SIZE];
-            let mut to_adapter_n = 0usize;
-
-            for (pkt, &action) in packets[..read_n].iter().zip(&actions[..read_n]) {
-                match action {
-                    PacketAction::ToMstcp => {
-                        to_mstcp[to_mstcp_n] = Some(pkt);
-                        to_mstcp_n += 1;
+                // Pass 1: classify & rewrite in place, or defer unknown SYN packets without blocking
+                for (pkt, action) in packets[..read_n]
+                    .iter_mut()
+                    .zip(actions[..read_n].iter_mut())
+                {
+                    if !pkt
+                        .get_device_flags()
+                        .contains(DirectionFlags::PACKET_FLAG_ON_SEND)
+                    {
+                        *action = PacketAction::ToMstcp;
+                        continue;
                     }
-                    PacketAction::ToAdapter => {
-                        to_adapter[to_adapter_n] = Some(pkt);
-                        to_adapter_n += 1;
+
+                    *action = process_outbound_packet(
+                        pkt,
+                        &cfg,
+                        &nat,
+                        &lookup,
+                        &mut pool,
+                        &mut warned_lso,
+                    );
+                }
+
+                // Pass 2: batch-reinject non-deferred packets into MSTCP or physical adapter
+                let mut to_mstcp: [Option<&IntermediateBuffer>; BATCH_SIZE] = [None; BATCH_SIZE];
+                let mut to_mstcp_n = 0usize;
+                let mut to_adapter: [Option<&IntermediateBuffer>; BATCH_SIZE] = [None; BATCH_SIZE];
+                let mut to_adapter_n = 0usize;
+
+                for (pkt, &action) in packets[..read_n].iter().zip(&actions[..read_n]) {
+                    match action {
+                        PacketAction::ToMstcp => {
+                            to_mstcp[to_mstcp_n] = Some(pkt);
+                            to_mstcp_n += 1;
+                        }
+                        PacketAction::ToAdapter => {
+                            to_adapter[to_adapter_n] = Some(pkt);
+                            to_adapter_n += 1;
+                        }
+                        PacketAction::Deferred | PacketAction::DropDuplicate => {}
                     }
-                    PacketAction::Deferred | PacketAction::DropDuplicate => {}
                 }
-            }
 
-            if to_mstcp_n > 0 {
-                if let Err(err) =
-                    driver.send_packets_to_mstcp_unsorted::<BATCH_SIZE>(&to_mstcp, to_mstcp_n)
-                {
-                    warn!("send_packets_to_mstcp_unsorted failed: {err}");
+                if to_mstcp_n > 0 {
+                    if let Err(err) =
+                        driver.send_packets_to_mstcp_unsorted::<BATCH_SIZE>(&to_mstcp, to_mstcp_n)
+                    {
+                        warn!("send_packets_to_mstcp_unsorted failed: {err}");
+                    }
                 }
-            }
-            if to_adapter_n > 0 {
-                if let Err(err) =
-                    driver.send_packets_to_adapters_unsorted::<BATCH_SIZE>(&to_adapter, to_adapter_n)
-                {
-                    warn!("send_packets_to_adapters_unsorted failed: {err}");
+                if to_adapter_n > 0 {
+                    if let Err(err) = driver
+                        .send_packets_to_adapters_unsorted::<BATCH_SIZE>(&to_adapter, to_adapter_n)
+                    {
+                        warn!("send_packets_to_adapters_unsorted failed: {err}");
+                    }
                 }
-            }
 
-            if lookup.has_ready() {
-                flush_ready_packets(
-                    &driver,
-                    &nat,
-                    &lookup,
-                    &mut pool,
-                    &mut ready_buf,
-                    &mut mstcp_slots,
-                    &mut adapter_slots,
-                );
-            }
-            if last_sweep.elapsed() >= EXPIRED_SWEEP_INTERVAL {
-                flush_expired_packets(&driver, &nat, &mut pool, &mut expired_slots);
-                last_sweep = Instant::now();
-            }
-            if cfg.adapter_selection.is_auto()
-                && (topology_dirty.load(Ordering::Relaxed) || debouncer.is_due(Instant::now()))
-            {
-                break;
-            }
+                if lookup.has_ready() {
+                    flush_ready_packets(
+                        &driver,
+                        &nat,
+                        &lookup,
+                        &mut pool,
+                        &mut ready_buf,
+                        &mut mstcp_slots,
+                        &mut adapter_slots,
+                    );
+                }
+                if last_sweep.elapsed() >= EXPIRED_SWEEP_INTERVAL {
+                    flush_expired_packets(&driver, &nat, &mut pool, &mut expired_slots);
+                    last_sweep = Instant::now();
+                }
+
+                read_n
+            },
+            || {
+                cfg.adapter_selection.is_auto()
+                    && (topology_dirty.load(Ordering::Acquire) || debouncer.is_due(Instant::now()))
+            },
+        );
+
+        has_more_packets = matches!(exit, InnerLoopExit::Yielded);
+        if exit == InnerLoopExit::Stopped {
+            break;
         }
     }
 
@@ -1144,5 +1208,100 @@ mod tests {
         assert!(nat.get_and_touch(&key1).is_none());
         assert!(nat.get_and_touch(&key2).is_none());
         assert!(pool.matches_generation(slot2, gen2).is_some());
+    }
+
+    #[test]
+    fn inner_loop_stops_immediately_on_running_false_under_sustained_traffic() {
+        let running = AtomicBool::new(true);
+        let mut batches = 0usize;
+
+        // Simulate endless packet arrival (`read_n == BATCH_SIZE` forever) while Ctrl-C fires on batch 3.
+        let exit = drain_nic_batches(
+            &running,
+            MAX_INNER_BATCHES,
+            || {
+                batches += 1;
+                if batches == 3 {
+                    running.store(false, Ordering::SeqCst);
+                }
+                BATCH_SIZE
+            },
+            || false,
+        );
+
+        assert_eq!(exit, InnerLoopExit::Stopped);
+        assert_eq!(batches, 3);
+
+        // If `running` is already false before entering, zero batches are read.
+        let mut extra = 0usize;
+        let exit_pre_stopped = drain_nic_batches(
+            &running,
+            MAX_INNER_BATCHES,
+            || {
+                extra += 1;
+                BATCH_SIZE
+            },
+            || false,
+        );
+        assert_eq!(exit_pre_stopped, InnerLoopExit::Stopped);
+        assert_eq!(extra, 0);
+    }
+
+    #[test]
+    fn inner_loop_yields_at_max_batches_budget_under_sustained_traffic() {
+        let running = AtomicBool::new(true);
+        let mut batches = 0usize;
+
+        let exit = drain_nic_batches(
+            &running,
+            MAX_INNER_BATCHES,
+            || {
+                batches += 1;
+                BATCH_SIZE
+            },
+            || false,
+        );
+
+        assert_eq!(exit, InnerLoopExit::Yielded);
+        assert_eq!(batches, MAX_INNER_BATCHES);
+    }
+
+    #[test]
+    fn inner_loop_drains_cleanly_and_yields_on_topology_signal() {
+        let running = AtomicBool::new(true);
+
+        // Normal burst drains to empty (`read_n == 0`) -> Drained.
+        let mut remaining = 2usize;
+        let mut processed = 0usize;
+        let drained = drain_nic_batches(
+            &running,
+            MAX_INNER_BATCHES,
+            || {
+                if remaining > 0 {
+                    remaining -= 1;
+                    processed += 1;
+                    BATCH_SIZE
+                } else {
+                    0
+                }
+            },
+            || false,
+        );
+        assert_eq!(drained, InnerLoopExit::Drained);
+        assert_eq!(processed, 2);
+
+        // Topology change signal yields early without waiting for batch budget -> Yielded.
+        let mut topo_batches = 0usize;
+        let yielded = drain_nic_batches(
+            &running,
+            MAX_INNER_BATCHES,
+            || {
+                topo_batches += 1;
+                BATCH_SIZE
+            },
+            || topo_batches >= 2,
+        );
+        assert_eq!(yielded, InnerLoopExit::Yielded);
+        assert_eq!(topo_batches, 2);
     }
 }
