@@ -1,9 +1,9 @@
 use crate::process::{
     ProcessTableProvider, Proto, RuleMatcher, SocketOwner, TcpTableSnapshot, UdpTableSnapshot,
 };
-use crate::process_cache::ProcessCache;
+use crate::process_cache::{ProcessCache, MAX_TREE_DEPTH};
 use anyhow::{Context, Result};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -112,7 +112,7 @@ struct LookupShared {
 /// Runs on a dedicated blocking OS thread (never starving Tokio workers) and drains
 /// all queued requests into a single `GetExtendedTcpTable` / `GetExtendedUdpTable`
 /// snapshot per burst, resolves `(PID, CreateTime)` precomputed rule decisions via
-/// the L3 ETW `ProcessCache` (falling back to on-demand queries on cache miss),
+/// the L3 ETW `ProcessCache` (or verified short-TTL queries when ETW is inactive),
 /// pushes `ResolveDecision` outcomes to the ready queue without mutating `NatTable`,
 /// and signals the packet driver loop (the sole writer to L1 `NatTable`) to validate
 /// slot generations, commit decisions, and batch-reinject deferred first packets.
@@ -226,7 +226,7 @@ fn evaluate_owner_with_cache<P: ProcessTableProvider>(
     fallback_pid_cache: &mut HashMap<u32, bool>,
     stats: &LookupStats,
 ) -> bool {
-    // Priority 0 (Highest): Self PID, System (0/4), or configured local proxy client PIDs.
+    // Priority 0 (Highest): Self PID, System (0/4), or configured/auto-excluded local proxy PIDs.
     if matcher.is_forced_excluded_pid(owner.pid) {
         return false;
     }
@@ -234,32 +234,125 @@ fn evaluate_owner_with_cache<P: ProcessTableProvider>(
         return true;
     }
 
-    // O(1) L3 ProcessMap lookup keyed by `(PID, ProcessCreationTime)` with precomputed decision.
-    if let Some(cached) = process_cache.get_for_connection(owner.pid, owner.create_time) {
-        stats.etw_cache_hits.fetch_add(1, Ordering::Relaxed);
-        if let Some(decision) = cached.decision {
-            return decision.should_proxy;
+    if process_cache.is_etw_active() {
+        // O(1) L3 ProcessMap lookup keyed by `(PID, ProcessCreationTime)` with precomputed decision.
+        if let Some(cached) = process_cache.get_for_connection(owner.pid, owner.create_time) {
+            stats.etw_cache_hits.fetch_add(1, Ordering::Relaxed);
+            if let Some(decision) = cached.decision {
+                return decision.should_proxy;
+            }
+            return process_cache
+                .precompute_for_key(cached.key(), matcher)
+                .is_some_and(|d| d.should_proxy);
         }
-        return process_cache
-            .precompute_for_key(cached.key(), matcher)
-            .is_some_and(|d| d.should_proxy);
+
+        // Per-batch dedup for on-demand OS fallback queries when L3 ETW cache missed.
+        if let Some(&cached) = fallback_pid_cache.get(&owner.pid) {
+            stats.pid_cache_hits.fetch_add(1, Ordering::Relaxed);
+            return cached;
+        }
+
+        let decision = if let Some(queried) = provider.query_process_info(owner.pid) {
+            process_cache
+                .upsert_and_precompute(queried, matcher)
+                .should_proxy
+        } else {
+            false
+        };
+        fallback_pid_cache.insert(owner.pid, decision);
+        return decision;
     }
 
-    // Per-batch dedup for on-demand OS fallback queries when L3 cache missed (e.g. --no-etw).
+    // Degraded non-ETW mode (--no-etw or ETW session failed/stopped):
+    // Never rely on unverified long-lived L3 records so PID reuse cannot cause proxy loops
+    // and missing ProcessStop events cannot leak memory.
     if let Some(&cached) = fallback_pid_cache.get(&owner.pid) {
         stats.pid_cache_hits.fetch_add(1, Ordering::Relaxed);
         return cached;
     }
 
-    let decision = if let Some(queried) = provider.query_process_info(owner.pid) {
-        process_cache
-            .upsert_and_precompute(queried, matcher)
-            .should_proxy
-    } else {
-        false
-    };
+    let decision = evaluate_owner_without_etw(owner.pid, matcher, process_cache, provider, stats);
     fallback_pid_cache.insert(owner.pid, decision);
     decision
+}
+
+fn evaluate_owner_without_etw<P: ProcessTableProvider>(
+    pid: u32,
+    matcher: &RuleMatcher,
+    process_cache: &ProcessCache,
+    provider: &P,
+    stats: &LookupStats,
+) -> bool {
+    if let Some(cached) =
+        process_cache.get_verified_for_non_etw(pid, |p| provider.query_process_create_time(p))
+    {
+        if let Some(decision) = cached.decision {
+            stats.etw_cache_hits.fetch_add(1, Ordering::Relaxed);
+            return decision.should_proxy;
+        }
+    }
+
+    let Some(current) = provider.query_process_info(pid) else {
+        process_cache.evict_pid(pid);
+        return false;
+    };
+
+    let mut chain = vec![current];
+    let mut parent_base_decision = None;
+
+    if matcher.needs_process_tree() {
+        let mut seen_pids = HashSet::with_capacity(8);
+        seen_pids.insert(pid);
+
+        while chain.len() < MAX_TREE_DEPTH {
+            let child = chain.last().unwrap();
+            let ppid = child.ppid;
+            let child_ct = child.create_time;
+            if ppid == 0 || ppid == child.pid || !seen_pids.insert(ppid) {
+                break;
+            }
+
+            if let Some(cached_parent) = process_cache
+                .get_verified_for_non_etw(ppid, |p| provider.query_process_create_time(p))
+            {
+                if cached_parent.create_time != 0
+                    && child_ct != 0
+                    && cached_parent.create_time > child_ct
+                {
+                    // Parent PID was reused after child started; do not inherit from unrelated process.
+                    break;
+                }
+                if let Some(dec) = cached_parent.decision {
+                    parent_base_decision = Some(dec);
+                    break;
+                }
+                chain.push(cached_parent);
+                continue;
+            }
+
+            let Some(live_parent) = provider.query_process_info(ppid) else {
+                break;
+            };
+            if live_parent.create_time != 0
+                && child_ct != 0
+                && live_parent.create_time > child_ct
+            {
+                // Parent PID was reused after child started; do not inherit from unrelated process.
+                break;
+            }
+            chain.push(live_parent);
+        }
+    }
+
+    let mut upstream_dec = parent_base_decision;
+    for mut info in chain.into_iter().rev() {
+        let dec = matcher.evaluate_with_parent(&info, upstream_dec);
+        info.decision = Some(dec);
+        process_cache.upsert_ephemeral(info);
+        upstream_dec = Some(dec);
+    }
+
+    upstream_dec.is_some_and(|d| d.should_proxy)
 }
 
 fn worker_loop<P, W>(
@@ -470,6 +563,58 @@ mod tests {
         }
     }
 
+    struct DynamicProcessState {
+        tcp_rows: Vec<(Ipv4Addr, u16, Ipv4Addr, u16, u32, u64)>,
+        procs: HashMap<u32, ProcessInfo>,
+    }
+
+    struct DynamicMockProvider {
+        state: Arc<Mutex<DynamicProcessState>>,
+        info_calls: Arc<AtomicUsize>,
+        create_time_calls: Arc<AtomicUsize>,
+    }
+
+    impl ProcessTableProvider for DynamicMockProvider {
+        fn refresh_tcp(&mut self, out: &mut TcpTableSnapshot) -> bool {
+            out.clear();
+            let guard = self.state.lock().unwrap();
+            for &(lip, lport, rip, rport, pid, ct) in &guard.tcp_rows {
+                out.insert_row_with_time(lip, lport, rip, rport, pid, ct);
+            }
+            true
+        }
+
+        fn refresh_udp(&mut self, out: &mut UdpTableSnapshot) -> bool {
+            out.clear();
+            true
+        }
+
+        fn query_image_path(&self, pid: u32) -> Option<String> {
+            self.state
+                .lock()
+                .unwrap()
+                .procs
+                .get(&pid)
+                .map(|p| p.image_path.clone())
+        }
+
+        fn query_process_create_time(&self, pid: u32) -> Option<u64> {
+            self.create_time_calls.fetch_add(1, Ordering::SeqCst);
+            self.state
+                .lock()
+                .unwrap()
+                .procs
+                .get(&pid)
+                .map(|p| p.create_time)
+                .filter(|&ct| ct != 0)
+        }
+
+        fn query_process_info(&self, pid: u32) -> Option<ProcessInfo> {
+            self.info_calls.fetch_add(1, Ordering::SeqCst);
+            self.state.lock().unwrap().procs.get(&pid).cloned()
+        }
+    }
+
     fn wait_for_outcomes(
         engine: &CoalescedLookupEngine,
         expected: usize,
@@ -569,8 +714,8 @@ mod tests {
         let snaps = tcp_calls.load(Ordering::SeqCst);
         assert!(snaps <= 2, "expected <= 2 TCP snapshots for 500 SYNs, got {snaps}");
         assert_eq!(udp_calls.load(Ordering::SeqCst), 0);
-        // L3 ProcessCache + precomputation avoids 500 OpenProcess/QueryFullProcessImageNameW calls
-        assert!(path_calls.load(Ordering::SeqCst) <= 2);
+        // Per-batch dedup avoids 500 OpenProcess/QueryFullProcessImageNameW calls (<= 2 PIDs * 2 batches)
+        assert!(path_calls.load(Ordering::SeqCst) <= 4);
         assert!(wake_count.load(Ordering::SeqCst) >= 1);
 
         let mut proxied = 0;
@@ -609,6 +754,7 @@ mod tests {
             },
         ));
         let process_cache = Arc::new(ProcessCache::new());
+        process_cache.set_etw_active(true);
         process_cache.record_etw_start_precompute(
             ProcessInfo::new(1000, 4, 100, r"D:\WorkTools\sub\launcher.exe".to_owned()),
             &matcher,
@@ -678,6 +824,7 @@ mod tests {
             },
         ));
         let process_cache = Arc::new(ProcessCache::new());
+        process_cache.set_etw_active(true);
 
         // Short-lived curl.exe (PID 4200, T=1000) starts, opens socket at T=1050, then exits.
         process_cache.record_etw_start_precompute(
@@ -747,6 +894,224 @@ mod tests {
         assert_eq!(by_slot[&1], ResolveDecision::Bypass);
         assert_eq!(by_slot[&2], ResolveDecision::Bypass);
         assert_eq!(path_calls.load(Ordering::SeqCst), 0);
+        engine.shutdown();
+    }
+
+    #[test]
+    fn non_etw_pid_reuse_within_short_ttl_does_not_loop_proxy_client() {
+        let local_ip = Ipv4Addr::new(192, 168, 1, 10);
+        let remote_ip = Ipv4Addr::new(93, 184, 216, 34);
+
+        let matcher = Arc::new(RuleMatcher::from_config_with_self_pid(
+            9999,
+            RuleSetConfig {
+                include_exe: vec![r"D:\EnvA\curl.exe".into()],
+                exclude_exe: vec!["clash-verge.exe".into()],
+                ..Default::default()
+            },
+        ));
+        let process_cache = Arc::new(ProcessCache::with_no_etw_ttl(Duration::from_secs(2)));
+        assert!(!process_cache.is_etw_active());
+
+        let mut initial_procs = HashMap::new();
+        initial_procs.insert(
+            4200,
+            ProcessInfo::new(4200, 4, 1000, r"D:\EnvA\curl.exe".to_owned()),
+        );
+        let state = Arc::new(Mutex::new(DynamicProcessState {
+            tcp_rows: vec![(local_ip, 47001, remote_ip, 443, 4200, 1050)],
+            procs: initial_procs,
+        }));
+        let info_calls = Arc::new(AtomicUsize::new(0));
+        let create_time_calls = Arc::new(AtomicUsize::new(0));
+
+        let provider = DynamicMockProvider {
+            state: Arc::clone(&state),
+            info_calls: Arc::clone(&info_calls),
+            create_time_calls: Arc::clone(&create_time_calls),
+        };
+
+        let mut engine = CoalescedLookupEngine::spawn(
+            LookupConfig::new(18080, 4),
+            matcher,
+            Arc::clone(&process_cache),
+            provider,
+            || {},
+        )
+        .unwrap();
+
+        // 1. First connection from curl.exe (PID 4200, T=1000) -> queried live and proxied.
+        assert!(engine.enqueue(LookupRequest {
+            slot_id: 0,
+            generation: 1,
+            proto: Proto::Tcp,
+            local_ip,
+            local_port: 47001,
+            remote_ip,
+            remote_port: 443,
+            enqueued_at: Instant::now(),
+            retries: 0,
+        }));
+        let out1 = wait_for_outcomes(&engine, 1);
+        assert_eq!(
+            out1[0].decision,
+            ResolveDecision::Proxy {
+                proxy_port: 18080 + (47001 % 4)
+            }
+        );
+        assert_eq!(info_calls.load(Ordering::SeqCst), 1);
+
+        // 2. Second connection from the SAME curl.exe within 2s TTL -> hits verified cache
+        //    via lightweight create_time check without calling query_process_info again.
+        {
+            let mut guard = state.lock().unwrap();
+            guard
+                .tcp_rows
+                .push((local_ip, 47002, remote_ip, 443, 4200, 1100));
+        }
+        assert!(engine.enqueue(LookupRequest {
+            slot_id: 1,
+            generation: 2,
+            proto: Proto::Tcp,
+            local_ip,
+            local_port: 47002,
+            remote_ip,
+            remote_port: 443,
+            enqueued_at: Instant::now(),
+            retries: 0,
+        }));
+        let out2 = wait_for_outcomes(&engine, 1);
+        assert_eq!(
+            out2[0].decision,
+            ResolveDecision::Proxy {
+                proxy_port: 18080 + (47002 % 4)
+            }
+        );
+        assert_eq!(info_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(create_time_calls.load(Ordering::SeqCst), 1);
+
+        // 3. curl.exe exits WITHOUT any ETW mark_exited, and clash-verge.exe reuses PID 4200
+        //    at T=2000 still inside the 2s TTL window. Verification detects create_time mismatch
+        //    (2000 != 1000), evicts stale entry, re-queries clash-verge.exe, and returns Bypass!
+        {
+            let mut guard = state.lock().unwrap();
+            guard.procs.insert(
+                4200,
+                ProcessInfo::new(4200, 4, 2000, r"C:\Proxy\clash-verge.exe".to_owned()),
+            );
+            guard.tcp_rows = vec![(local_ip, 47003, remote_ip, 443, 4200, 2050)];
+        }
+        assert!(engine.enqueue(LookupRequest {
+            slot_id: 2,
+            generation: 3,
+            proto: Proto::Tcp,
+            local_ip,
+            local_port: 47003,
+            remote_ip,
+            remote_port: 443,
+            enqueued_at: Instant::now(),
+            retries: 0,
+        }));
+        let out3 = wait_for_outcomes(&engine, 1);
+        assert_eq!(out3[0].decision, ResolveDecision::Bypass);
+        assert_eq!(info_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(process_cache.len(), 1);
+        assert_eq!(process_cache.get_active(4200).unwrap().create_time, 2000);
+
+        engine.shutdown();
+    }
+
+    #[test]
+    fn non_etw_live_parent_tree_inherits_proxy_and_rejects_reused_parent_pid() {
+        let local_ip = Ipv4Addr::new(192, 168, 1, 10);
+        let remote_ip = Ipv4Addr::new(93, 184, 216, 34);
+
+        let matcher = Arc::new(RuleMatcher::from_config_with_self_pid(
+            9999,
+            RuleSetConfig {
+                include_dir: vec![r"D:\WorkTools".into()],
+                inherit_children: true,
+                ..Default::default()
+            },
+        ));
+        let process_cache = Arc::new(ProcessCache::with_no_etw_ttl(Duration::from_secs(2)));
+
+        let mut procs = HashMap::new();
+        // Genuine parent (create_time 1000 <= child 2000)
+        procs.insert(
+            100,
+            ProcessInfo::new(100, 4, 1000, r"D:\WorkTools\launcher.exe".to_owned()),
+        );
+        procs.insert(
+            200,
+            ProcessInfo::new(200, 100, 2000, r"C:\Tools\python.exe".to_owned()),
+        );
+        // Reused parent PID 101 (create_time 3000 > child 1500) -> must NOT inherit Proxy
+        procs.insert(
+            101,
+            ProcessInfo::new(101, 4, 3000, r"D:\WorkTools\reused.exe".to_owned()),
+        );
+        procs.insert(
+            300,
+            ProcessInfo::new(300, 101, 1500, r"C:\Tools\helper.exe".to_owned()),
+        );
+
+        let state = Arc::new(Mutex::new(DynamicProcessState {
+            tcp_rows: vec![
+                (local_ip, 48001, remote_ip, 443, 200, 2100),
+                (local_ip, 48002, remote_ip, 443, 300, 1600),
+            ],
+            procs,
+        }));
+        let provider = DynamicMockProvider {
+            state,
+            info_calls: Arc::new(AtomicUsize::new(0)),
+            create_time_calls: Arc::new(AtomicUsize::new(0)),
+        };
+
+        let mut engine = CoalescedLookupEngine::spawn(
+            LookupConfig::new(18080, 4),
+            matcher,
+            process_cache,
+            provider,
+            || {},
+        )
+        .unwrap();
+
+        let now = Instant::now();
+        assert!(engine.enqueue(LookupRequest {
+            slot_id: 0,
+            generation: 1,
+            proto: Proto::Tcp,
+            local_ip,
+            local_port: 48001,
+            remote_ip,
+            remote_port: 443,
+            enqueued_at: now,
+            retries: 0,
+        }));
+        assert!(engine.enqueue(LookupRequest {
+            slot_id: 1,
+            generation: 2,
+            proto: Proto::Tcp,
+            local_ip,
+            local_port: 48002,
+            remote_ip,
+            remote_port: 443,
+            enqueued_at: now,
+            retries: 0,
+        }));
+
+        let outcomes = wait_for_outcomes(&engine, 2);
+        let by_slot: HashMap<usize, ResolveDecision> =
+            outcomes.into_iter().map(|o| (o.slot_id, o.decision)).collect();
+        assert_eq!(
+            by_slot[&0],
+            ResolveDecision::Proxy {
+                proxy_port: 18080 + (48001 % 4)
+            }
+        );
+        assert_eq!(by_slot[&1], ResolveDecision::Bypass);
         engine.shutdown();
     }
 
