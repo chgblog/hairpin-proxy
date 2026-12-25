@@ -791,6 +791,16 @@ pub fn run_packet_loop(
     Ok(())
 }
 
+/// Checks whether `port` falls within `[base_port, base_port + shards)` using `u32` arithmetic
+/// so ranges reaching port `65535` (e.g. `base_port = 65532, shards = 4`) are not truncated by `u16` saturation.
+#[inline]
+fn is_proxy_listener_port(port: u16, base_port: u16, shards: u16) -> bool {
+    let start = u32::from(base_port);
+    let end = start + u32::from(shards);
+    let p = u32::from(port);
+    p >= start && p < end
+}
+
 fn process_outbound_packet(
     pkt: &mut IntermediateBuffer,
     cfg: &DriverConfig,
@@ -825,8 +835,7 @@ fn process_outbound_packet(
     }
 
     // Path A: reply from local transparent listener (LocalIP:ProxyPort -> Remote:AppPort)
-    let port_end = cfg.base_port.saturating_add(cfg.shards);
-    if meta.src_port >= cfg.base_port && meta.src_port < port_end {
+    if is_proxy_listener_port(meta.src_port, cfg.base_port, cfg.shards) {
         let key = NatKey {
             local_ip: meta.src_ip,
             remote_ip: meta.dst_ip,
@@ -1095,6 +1104,27 @@ mod tests {
         tcp[12] = 0x50;
         tcp[13] = 0x02; // SYN
         frame
+    }
+
+    #[test]
+    fn proxy_listener_port_range_includes_65535_without_u16_saturation() {
+        // base_port = 65532, shards = 4 -> valid ports are 65532, 65533, 65534, 65535.
+        assert!(!is_proxy_listener_port(65531, 65532, 4));
+        assert!(is_proxy_listener_port(65532, 65532, 4));
+        assert!(is_proxy_listener_port(65533, 65532, 4));
+        assert!(is_proxy_listener_port(65534, 65532, 4));
+        assert!(is_proxy_listener_port(65535, 65532, 4));
+
+        // Single-shard boundary at u16::MAX.
+        assert!(!is_proxy_listener_port(65534, 65535, 1));
+        assert!(is_proxy_listener_port(65535, 65535, 1));
+
+        // Normal range and empty range.
+        assert!(!is_proxy_listener_port(18079, 18080, 4));
+        assert!(is_proxy_listener_port(18080, 18080, 4));
+        assert!(is_proxy_listener_port(18083, 18080, 4));
+        assert!(!is_proxy_listener_port(18084, 18080, 4));
+        assert!(!is_proxy_listener_port(18080, 18080, 0));
     }
 
     #[test]

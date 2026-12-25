@@ -92,26 +92,58 @@ pub fn normalize_windows_path(raw: &str) -> String {
 }
 
 /// Expands symlinks, NTFS directory junctions, and `subst` virtual drives when the path
-/// exists on disk, then normalizes it (strips `\\?\` and unifies separators to `\`).
-/// Falls back cleanly to [`normalize_windows_path`] when the target is inaccessible or nonexistent.
+/// (or its nearest existing ancestor directory) exists on disk, then normalizes it (strips
+/// `\\?\` and unifies separators to `\`).
+///
+/// Walking up to the nearest existing ancestor ensures rules targeting not-yet-created files
+/// under a symlinked directory (e.g. `D:\LinkDir\venv\Scripts\python.exe`) canonicalize to the
+/// same real path prefix that running processes will later resolve to.
+/// Falls back cleanly to [`normalize_windows_path`] when no existing ancestor can be resolved.
 pub fn canonicalize_windows_path(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return String::new();
     }
     if looks_like_filesystem_path(trimmed) {
-        if let Ok(resolved) = std::fs::canonicalize(Path::new(trimmed)) {
-            return normalize_windows_path(&resolved.to_string_lossy());
+        if let Some(resolved) = canonicalize_existing_or_ancestor(Path::new(trimmed)) {
+            return resolved;
         }
         let normalized = normalize_windows_path(trimmed);
         if normalized != trimmed {
-            if let Ok(resolved) = std::fs::canonicalize(Path::new(&normalized)) {
-                return normalize_windows_path(&resolved.to_string_lossy());
+            if let Some(resolved) = canonicalize_existing_or_ancestor(Path::new(&normalized)) {
+                return resolved;
             }
         }
         return normalized;
     }
     normalize_windows_path(trimmed)
+}
+
+fn canonicalize_existing_or_ancestor(path: &Path) -> Option<String> {
+    if let Ok(resolved) = std::fs::canonicalize(path) {
+        return Some(normalize_windows_path(&resolved.to_string_lossy()));
+    }
+
+    let mut tail: Vec<&std::ffi::OsStr> = Vec::new();
+    let mut cur = path;
+    while let Some(name) = cur.file_name() {
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        if parent.as_os_str().is_empty() {
+            break;
+        }
+        tail.push(name);
+        if let Ok(mut resolved) = std::fs::canonicalize(parent) {
+            for component in tail.into_iter().rev() {
+                resolved.push(component);
+            }
+            return Some(normalize_windows_path(&resolved.to_string_lossy()));
+        }
+        cur = parent;
+    }
+
+    None
 }
 
 fn looks_like_filesystem_path(s: &str) -> bool {
@@ -2129,6 +2161,40 @@ mod tests {
         let resolved_link = canonicalize_windows_path(&link_file.to_string_lossy());
         let resolved_real = canonicalize_windows_path(&real_file.to_string_lossy());
         assert_eq!(resolved_link, resolved_real);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn canonicalize_expands_symlink_ancestor_for_nonexistent_target() {
+        use std::os::unix::fs::symlink;
+        let base = std::env::temp_dir().join(format!(
+            "hairpin_proxy_symlink_ancestor_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let real_dir = base.join("real_dir");
+        let link_dir = base.join("link_dir");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        symlink(&real_dir, &link_dir).unwrap();
+
+        // Single-level nonexistent file under a symlinked directory (e.g. D:\LinkDir\python.exe).
+        let link_exe = link_dir.join("python.exe");
+        let real_exe = real_dir.join("python.exe");
+        let before_single = canonicalize_windows_path(&link_exe.to_string_lossy());
+        std::fs::write(&real_exe, b"dummy").unwrap();
+        let after_single = canonicalize_windows_path(&link_exe.to_string_lossy());
+        assert_eq!(before_single, after_single);
+
+        // Multi-level nonexistent nested path (e.g. newly created venv under D:\LinkDir).
+        let link_nested = link_dir.join("venv").join("Scripts").join("python.exe");
+        let real_nested = real_dir.join("venv").join("Scripts").join("python.exe");
+        let before_nested = canonicalize_windows_path(&link_nested.to_string_lossy());
+        std::fs::create_dir_all(real_nested.parent().unwrap()).unwrap();
+        std::fs::write(&real_nested, b"dummy").unwrap();
+        let after_nested = canonicalize_windows_path(&link_nested.to_string_lossy());
+        assert_eq!(before_nested, after_nested);
 
         let _ = std::fs::remove_dir_all(&base);
     }
