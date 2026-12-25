@@ -756,17 +756,163 @@ pub(crate) fn sort_processes_parent_first(items: &mut Vec<ProcessInfo>) {
     }
 }
 
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RawProcessStartFields {
+    pub pid: u32,
+    pub create_time: u64,
+    pub ppid: u32,
+}
+
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RawProcessStopFields {
+    pub pid: u32,
+    pub create_time: u64,
+}
+
+/// Parses `Microsoft-Windows-Kernel-Process` Event ID 1 (`ProcessStart`) raw payload
+/// according to `EventDescriptor.Version`:
+/// - v0/v1/v2: `[0..4] ProcessID`, `[4..12] CreateTime`, `[12..16] ParentProcessID`
+/// - v3/v4+:   `[0..4] ProcessID`, `[4..12] ProcessSequenceNumber`, `[12..20] CreateTime`, `[20..24] ParentProcessID`
+#[cfg(any(windows, test))]
+pub(crate) fn parse_raw_process_start(version: u8, data: &[u8]) -> Option<RawProcessStartFields> {
+    if data.len() < 4 {
+        return None;
+    }
+    let pid = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+    let ct_off = if version >= 3 { 12 } else { 4 };
+    let ppid_off = ct_off + 8;
+
+    let create_time = if data.len() >= ct_off + 8 {
+        u64::from_le_bytes(data[ct_off..ct_off + 8].try_into().ok()?)
+    } else {
+        0
+    };
+    let ppid = if data.len() >= ppid_off + 4 {
+        u32::from_le_bytes(data[ppid_off..ppid_off + 4].try_into().ok()?)
+    } else {
+        0
+    };
+
+    Some(RawProcessStartFields {
+        pid,
+        create_time,
+        ppid,
+    })
+}
+
+/// Parses `Microsoft-Windows-Kernel-Process` Event ID 2 (`ProcessStop`) raw payload
+/// according to `EventDescriptor.Version`:
+/// - v0/v1: `[0..4] ProcessID`, `[4..12] CreateTime`
+/// - v2+:   `[0..4] ProcessID`, `[4..12] ProcessSequenceNumber`, `[12..20] CreateTime`
+#[cfg(any(windows, test))]
+pub(crate) fn parse_raw_process_stop(version: u8, data: &[u8]) -> Option<RawProcessStopFields> {
+    if data.len() < 4 {
+        return None;
+    }
+    let pid = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+    let ct_off = if version >= 2 { 12 } else { 4 };
+
+    let create_time = if data.len() >= ct_off + 8 {
+        u64::from_le_bytes(data[ct_off..ct_off + 8].try_into().ok()?)
+    } else {
+        0
+    };
+
+    Some(RawProcessStopFields { pid, create_time })
+}
+
+#[cfg(any(windows, test))]
+fn is_dos_or_unc_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    path.starts_with(r"\\")
+        || (bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'\\')
+}
+
+/// Maps an NT device path (e.g. `\Device\HarddiskVolume3\Windows\System32\curl.exe`)
+/// to a Win32 drive path (`C:\Windows\System32\curl.exe`) using pre-sorted `(device, drive_letter)` pairs.
+#[cfg(any(windows, test))]
+pub(crate) fn match_dos_device_mapping(
+    mappings: &[(String, char)],
+    nt_path: &str,
+) -> Option<String> {
+    for (dev, letter) in mappings {
+        if dev.is_empty() || nt_path.len() < dev.len() {
+            continue;
+        }
+        let boundary_ok = nt_path.len() == dev.len()
+            || nt_path.as_bytes().get(dev.len()) == Some(&b'\\');
+        if boundary_ok
+            && nt_path.is_char_boundary(dev.len())
+            && nt_path[..dev.len()].eq_ignore_ascii_case(dev)
+        {
+            return Some(format!("{letter}:{}", &nt_path[dev.len()..]));
+        }
+    }
+    None
+}
+
+/// Resolves `(image_path, create_time, ppid)` for an ETW `ProcessStart` event without
+/// ever pairing a reused PID's live Win32 image path with an older event's `CreateTime`.
+///
+/// Strategy:
+/// 1. Fast zero-`OpenProcess` path: if ETW already provides a resolved DOS/UNC `etw_image_path`
+///    along with non-zero `etw_create_time` and `etw_ppid`, use it directly.
+/// 2. Otherwise query live Win32 metadata via `query_live(pid)` and accept it ONLY when
+///    `etw_create_time == 0` or `win32_ct != 0 && win32_ct == etw_create_time`.
+/// 3. On mismatch (high-speed PID reuse) or `OpenProcess` failure, discard live Win32 metadata
+///    and fall back to the event's own `etw_image_path` if available, or return `None`.
+#[cfg(any(windows, test))]
+pub(crate) fn resolve_etw_start_metadata<F>(
+    pid: u32,
+    etw_create_time: u64,
+    etw_ppid: u32,
+    etw_image_path: Option<String>,
+    query_live: F,
+) -> Option<(String, u64, u32)>
+where
+    F: FnOnce(u32) -> Option<(String, u64, u32)>,
+{
+    let etw_path_is_dos = etw_image_path.as_deref().is_some_and(is_dos_or_unc_path);
+
+    if etw_path_is_dos && etw_create_time != 0 && etw_ppid != 0 {
+        return etw_image_path.map(|p| (p, etw_create_time, etw_ppid));
+    }
+
+    if let Some((win32_path, win32_ct, win32_ppid)) = query_live(pid) {
+        let ct_verified = etw_create_time == 0 || (win32_ct != 0 && win32_ct == etw_create_time);
+        if ct_verified {
+            let ct = if etw_create_time != 0 {
+                etw_create_time
+            } else {
+                win32_ct
+            };
+            let ppid = if etw_ppid != 0 { etw_ppid } else { win32_ppid };
+            return Some((win32_path, ct, ppid));
+        }
+    }
+
+    etw_image_path.map(|path| (path, etw_create_time, etw_ppid))
+}
+
 #[cfg(windows)]
 mod win_etw {
     use super::{
-        canonicalize_windows_path, sort_processes_parent_first, ProcessCache, ProcessInfo,
+        canonicalize_windows_path, match_dos_device_mapping, parse_raw_process_start,
+        parse_raw_process_stop, resolve_etw_start_metadata, sort_processes_parent_first,
+        ProcessCache, ProcessInfo,
     };
     use crate::process::RuleMatcher;
     use anyhow::{anyhow, Context, Result};
     use std::ffi::c_void;
     use std::mem::size_of;
-    use std::sync::Arc;
+    use std::sync::{Arc, OnceLock, RwLock};
     use std::thread::{self, JoinHandle};
+    use std::time::{Duration, Instant};
     use tracing::{debug, info, warn};
     use windows::core::{GUID, PCWSTR, PWSTR};
     use windows::Win32::Foundation::{
@@ -799,6 +945,14 @@ mod win_etw {
     const EVENT_ID_PROCESS_STOP: u16 = 2;
     const SESSION_NAME: &str = "hairpin-proxy-etw-process";
     const MAX_WIN32_PATH_CHARS: usize = 32_768;
+    const DOS_DEVICE_REFRESH_COOLDOWN: Duration = Duration::from_secs(5);
+
+    struct DosDeviceCacheState {
+        mappings: Vec<(String, char)>,
+        refreshed_at: Instant,
+    }
+
+    static DOS_DEVICE_CACHE: OnceLock<RwLock<DosDeviceCacheState>> = OnceLock::new();
 
     #[repr(C)]
     struct ProcessBasicInformation {
@@ -965,12 +1119,8 @@ mod win_etw {
         query_process_metadata(pid).map(|(path, ct, _)| (path, ct))
     }
 
-    /// Converts an NT device path (e.g. `\Device\HarddiskVolume3\Windows\System32\curl.exe`)
-    /// from ETW `ImageName` fallback into a Win32 drive path (`C:\Windows\System32\curl.exe`).
-    fn nt_device_path_to_dos_path(nt_path: &str) -> String {
-        if !nt_path.starts_with('\\') || nt_path.starts_with(r"\\") {
-            return nt_path.to_owned();
-        }
+    fn build_dos_device_mappings() -> Vec<(String, char)> {
+        let mut mappings = Vec::new();
         let mut target_buf = [0u16; 512];
         for letter in b'A'..=b'Z' {
             let dos_wide = [letter as u16, b':' as u16, 0u16];
@@ -984,20 +1134,57 @@ mod win_etw {
             if len == 0 {
                 continue;
             }
-            let nul = target_buf[..len as usize]
+            let valid_len = (len as usize).min(target_buf.len());
+            let nul = target_buf[..valid_len]
                 .iter()
                 .position(|&c| c == 0)
-                .unwrap_or(len as usize);
+                .unwrap_or(valid_len);
             let dev = String::from_utf16_lossy(&target_buf[..nul]);
-            if dev.is_empty() || nt_path.len() < dev.len() {
-                continue;
-            }
-            let boundary_ok = nt_path.len() == dev.len()
-                || nt_path.as_bytes().get(dev.len()) == Some(&b'\\');
-            if boundary_ok && nt_path[..dev.len()].eq_ignore_ascii_case(&dev) {
-                return format!("{}:{}", letter as char, &nt_path[dev.len()..]);
+            if !dev.is_empty() {
+                mappings.push((dev, letter as char));
             }
         }
+        // Sort longest device prefix first so more specific mappings win.
+        mappings.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        mappings
+    }
+
+    /// Converts an NT device path (e.g. `\Device\HarddiskVolume3\Windows\System32\curl.exe`)
+    /// from ETW `ImageName` into a Win32 drive path (`C:\Windows\System32\curl.exe`).
+    /// Caches DOS device mappings in memory and refreshes at most once per cooldown on miss.
+    fn nt_device_path_to_dos_path(nt_path: &str) -> String {
+        if !nt_path.starts_with('\\') || nt_path.starts_with(r"\\") {
+            return nt_path.to_owned();
+        }
+        let cache = DOS_DEVICE_CACHE.get_or_init(|| {
+            RwLock::new(DosDeviceCacheState {
+                mappings: build_dos_device_mappings(),
+                refreshed_at: Instant::now(),
+            })
+        });
+
+        let should_refresh = {
+            let guard = cache.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(dos) = match_dos_device_mapping(&guard.mappings, nt_path) {
+                return dos;
+            }
+            guard.refreshed_at.elapsed() >= DOS_DEVICE_REFRESH_COOLDOWN
+        };
+
+        if should_refresh {
+            let mut guard = cache.write().unwrap_or_else(|e| e.into_inner());
+            if let Some(dos) = match_dos_device_mapping(&guard.mappings, nt_path) {
+                return dos;
+            }
+            if guard.refreshed_at.elapsed() >= DOS_DEVICE_REFRESH_COOLDOWN {
+                guard.mappings = build_dos_device_mappings();
+                guard.refreshed_at = Instant::now();
+                if let Some(dos) = match_dos_device_mapping(&guard.mappings, nt_path) {
+                    return dos;
+                }
+            }
+        }
+
         nt_path.to_owned()
     }
 
@@ -1181,6 +1368,7 @@ mod win_etw {
         }
         let ctx = unsafe { &*(rec.UserContext as *const EtwContext) };
         let event_id = rec.EventHeader.EventDescriptor.Id;
+        let version = rec.EventHeader.EventDescriptor.Version;
         let data = if rec.UserData.is_null() || rec.UserDataLength == 0 {
             &[][..]
         } else {
@@ -1191,11 +1379,10 @@ mod win_etw {
 
         match event_id {
             EVENT_ID_PROCESS_START => {
-                // Version-agnostic TDH property parsing with raw-offset fallback.
-                let pid = tdh_read_u32(record, PROP_PROCESS_ID).or_else(|| {
-                    (data.len() >= 4)
-                        .then(|| u32::from_le_bytes([data[0], data[1], data[2], data[3]]))
-                });
+                // Version-agnostic TDH property parsing with version-aware raw-offset fallback.
+                let raw_fallback = parse_raw_process_start(version, data);
+                let pid = tdh_read_u32(record, PROP_PROCESS_ID)
+                    .or_else(|| raw_fallback.map(|r| r.pid));
                 let Some(pid) = pid else {
                     return;
                 };
@@ -1204,40 +1391,28 @@ mod win_etw {
                 }
 
                 let etw_create_time = tdh_read_u64(record, PROP_CREATE_TIME)
-                    .or_else(|| {
-                        (data.len() >= 12).then(|| {
-                            u64::from_le_bytes([
-                                data[4], data[5], data[6], data[7], data[8], data[9], data[10],
-                                data[11],
-                            ])
-                        })
-                    })
+                    .or_else(|| raw_fallback.map(|r| r.create_time))
                     .unwrap_or(0);
 
                 let etw_ppid = tdh_read_u32(record, PROP_PARENT_PROCESS_ID)
-                    .or_else(|| {
-                        (data.len() >= 16)
-                            .then(|| u32::from_le_bytes([data[12], data[13], data[14], data[15]]))
-                    })
+                    .or_else(|| raw_fallback.map(|r| r.ppid))
                     .unwrap_or(0);
 
-                let (path, create_time, ppid) =
-                    if let Some((win32_path, win32_ct, win32_ppid)) = query_process_metadata(pid) {
-                        let ct = if etw_create_time != 0 {
-                            etw_create_time
-                        } else {
-                            win32_ct
-                        };
-                        let parent = if etw_ppid != 0 { etw_ppid } else { win32_ppid };
-                        (win32_path, ct, parent)
-                    } else if let Some(raw_img) = tdh_read_string(record, PROP_IMAGE_NAME) {
-                        // Ultra-short-lived process already exited before OpenProcess: recover from ETW ImageName.
-                        let dos_path = nt_device_path_to_dos_path(&raw_img);
-                        let canonical = canonicalize_windows_path(&dos_path);
-                        (canonical, etw_create_time, etw_ppid)
-                    } else {
-                        return;
-                    };
+                let etw_image_path = tdh_read_string(record, PROP_IMAGE_NAME).and_then(|raw_img| {
+                    let dos_path = nt_device_path_to_dos_path(&raw_img);
+                    let canonical = canonicalize_windows_path(&dos_path);
+                    (!canonical.is_empty()).then_some(canonical)
+                });
+
+                let Some((path, create_time, ppid)) = resolve_etw_start_metadata(
+                    pid,
+                    etw_create_time,
+                    etw_ppid,
+                    etw_image_path,
+                    query_process_metadata,
+                ) else {
+                    return;
+                };
 
                 ctx.cache.record_etw_start_precompute(
                     ProcessInfo::new(pid, ppid, create_time, path),
@@ -1245,10 +1420,9 @@ mod win_etw {
                 );
             }
             EVENT_ID_PROCESS_STOP => {
-                let pid = tdh_read_u32(record, PROP_PROCESS_ID).or_else(|| {
-                    (data.len() >= 4)
-                        .then(|| u32::from_le_bytes([data[0], data[1], data[2], data[3]]))
-                });
+                let raw_fallback = parse_raw_process_stop(version, data);
+                let pid = tdh_read_u32(record, PROP_PROCESS_ID)
+                    .or_else(|| raw_fallback.map(|r| r.pid));
                 let Some(pid) = pid else {
                     return;
                 };
@@ -1256,14 +1430,7 @@ mod win_etw {
                     return;
                 }
                 let create_time = tdh_read_u64(record, PROP_CREATE_TIME)
-                    .or_else(|| {
-                        (data.len() >= 12).then(|| {
-                            u64::from_le_bytes([
-                                data[4], data[5], data[6], data[7], data[8], data[9], data[10],
-                                data[11],
-                            ])
-                        })
-                    })
+                    .or_else(|| raw_fallback.map(|r| r.create_time))
                     .unwrap_or(0);
                 ctx.cache.mark_exited(pid, create_time);
             }
@@ -1687,6 +1854,181 @@ mod tests {
         assert!(cache.get_active(100).unwrap().decision.unwrap().should_proxy);
         assert!(cache.get_active(200).unwrap().decision.unwrap().should_proxy);
         assert!(cache.get_active(300).unwrap().decision.unwrap().should_proxy);
+    }
+
+    #[test]
+    fn parse_raw_process_start_respects_version_offsets() {
+        // v0 / v1 / v2: [0..4] PID, [4..12] CreateTime, [12..16] ParentPID (no ProcessSequenceNumber)
+        let mut v2_buf = Vec::new();
+        v2_buf.extend_from_slice(&4200u32.to_le_bytes());
+        v2_buf.extend_from_slice(&133_500_000_000_000_000u64.to_le_bytes());
+        v2_buf.extend_from_slice(&1000u32.to_le_bytes());
+        for ver in [0u8, 1, 2] {
+            let parsed = parse_raw_process_start(ver, &v2_buf).unwrap();
+            assert_eq!(
+                parsed,
+                RawProcessStartFields {
+                    pid: 4200,
+                    create_time: 133_500_000_000_000_000,
+                    ppid: 1000,
+                }
+            );
+        }
+
+        // v3 / v4+: [0..4] PID, [4..12] ProcessSequenceNumber, [12..20] CreateTime, [20..24] ParentPID
+        let mut v3_buf = Vec::new();
+        v3_buf.extend_from_slice(&4200u32.to_le_bytes());
+        v3_buf.extend_from_slice(&987_654u64.to_le_bytes()); // ProcessSequenceNumber
+        v3_buf.extend_from_slice(&133_600_000_000_000_000u64.to_le_bytes());
+        v3_buf.extend_from_slice(&2048u32.to_le_bytes());
+        for ver in [3u8, 4] {
+            let parsed = parse_raw_process_start(ver, &v3_buf).unwrap();
+            assert_eq!(
+                parsed,
+                RawProcessStartFields {
+                    pid: 4200,
+                    create_time: 133_600_000_000_000_000,
+                    ppid: 2048,
+                }
+            );
+        }
+
+        // Truncated payloads degrade safely without panicking or misreading sequence number.
+        assert!(parse_raw_process_start(3, &[1, 2, 3]).is_none());
+        let short_v3 = parse_raw_process_start(3, &v3_buf[..16]).unwrap();
+        assert_eq!(short_v3.pid, 4200);
+        assert_eq!(short_v3.create_time, 0);
+        assert_eq!(short_v3.ppid, 0);
+    }
+
+    #[test]
+    fn parse_raw_process_stop_respects_version_offsets() {
+        // v0 / v1: [0..4] PID, [4..12] CreateTime
+        let mut v1_buf = Vec::new();
+        v1_buf.extend_from_slice(&4200u32.to_le_bytes());
+        v1_buf.extend_from_slice(&133_500_000_000_000_000u64.to_le_bytes());
+        for ver in [0u8, 1] {
+            let parsed = parse_raw_process_stop(ver, &v1_buf).unwrap();
+            assert_eq!(
+                parsed,
+                RawProcessStopFields {
+                    pid: 4200,
+                    create_time: 133_500_000_000_000_000,
+                }
+            );
+        }
+
+        // v2+: [0..4] PID, [4..12] ProcessSequenceNumber, [12..20] CreateTime
+        let mut v2_buf = Vec::new();
+        v2_buf.extend_from_slice(&4200u32.to_le_bytes());
+        v2_buf.extend_from_slice(&42u64.to_le_bytes()); // ProcessSequenceNumber
+        v2_buf.extend_from_slice(&133_700_000_000_000_000u64.to_le_bytes());
+        for ver in [2u8, 3] {
+            let parsed = parse_raw_process_stop(ver, &v2_buf).unwrap();
+            assert_eq!(
+                parsed,
+                RawProcessStopFields {
+                    pid: 4200,
+                    create_time: 133_700_000_000_000_000,
+                }
+            );
+        }
+
+        assert!(parse_raw_process_stop(2, &[0, 0]).is_none());
+        let short_v2 = parse_raw_process_stop(2, &v2_buf[..12]).unwrap();
+        assert_eq!(short_v2.pid, 4200);
+        assert_eq!(short_v2.create_time, 0);
+    }
+
+    #[test]
+    fn resolve_etw_start_metadata_prevents_pid_reuse_poisoning() {
+        // 1. Fast zero-OpenProcess path when ETW ImageName is already a DOS path with CT & PPID.
+        let mut live_called = false;
+        let fast = resolve_etw_start_metadata(
+            4200,
+            1000,
+            500,
+            Some(r"D:\EnvA\curl.exe".to_owned()),
+            |_| {
+                live_called = true;
+                Some((r"C:\Proxy\clash-verge.exe".to_owned(), 2000, 4))
+            },
+        );
+        assert!(!live_called);
+        assert_eq!(fast, Some((r"D:\EnvA\curl.exe".to_owned(), 1000, 500)));
+
+        // 2. High-speed PID reuse when live query is needed (e.g. etw_ppid == 0):
+        //    live Win32 metadata belongs to process B (ct=2000 != etw_ct=1000), so it MUST be rejected
+        //    and fall back to process A's own ETW ImageName.
+        let reused_with_img = resolve_etw_start_metadata(
+            4200,
+            1000,
+            0,
+            Some(r"D:\EnvA\curl.exe".to_owned()),
+            |_| Some((r"C:\Proxy\clash-verge.exe".to_owned(), 2000, 888)),
+        );
+        assert_eq!(
+            reused_with_img,
+            Some((r"D:\EnvA\curl.exe".to_owned(), 1000, 0))
+        );
+
+        // 3. PID reuse with no ETW ImageName -> must return None rather than poisoning cache.
+        let reused_no_img = resolve_etw_start_metadata(4200, 1000, 500, None, |_| {
+            Some((r"C:\Proxy\clash-verge.exe".to_owned(), 2000, 888))
+        });
+        assert!(reused_no_img.is_none());
+
+        // 4. Unverifiable live metadata (win32_ct == 0 while etw_create_time != 0) must also be rejected.
+        let unverified_ct = resolve_etw_start_metadata(4200, 1000, 500, None, |_| {
+            Some((r"C:\Proxy\clash-verge.exe".to_owned(), 0, 888))
+        });
+        assert!(unverified_ct.is_none());
+
+        // 5. Verified match (win32_ct == etw_create_time) enriches missing ImageName & PPID.
+        let matched = resolve_etw_start_metadata(4200, 1000, 0, None, |_| {
+            Some((r"D:\EnvA\curl.exe".to_owned(), 1000, 500))
+        });
+        assert_eq!(matched, Some((r"D:\EnvA\curl.exe".to_owned(), 1000, 500)));
+
+        // 6. When etw_create_time == 0, live Win32 create_time is adopted.
+        let zero_etw_ct = resolve_etw_start_metadata(4200, 0, 500, None, |_| {
+            Some((r"D:\EnvA\curl.exe".to_owned(), 1000, 999))
+        });
+        assert_eq!(
+            zero_etw_ct,
+            Some((r"D:\EnvA\curl.exe".to_owned(), 1000, 500))
+        );
+    }
+
+    #[test]
+    fn dos_device_mapping_respects_prefix_boundaries_and_longest_match() {
+        let mut mappings = vec![
+            (r"\Device\HarddiskVolume1".to_owned(), 'C'),
+            (r"\Device\HarddiskVolume10".to_owned(), 'D'),
+            (r"\Device\HarddiskVolume1\Sub".to_owned(), 'X'),
+        ];
+        mappings.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+
+        // Volume10 must not be mis-matched by Volume1 prefix.
+        assert_eq!(
+            match_dos_device_mapping(&mappings, r"\Device\HarddiskVolume10\Tools\app.exe"),
+            Some(r"D:\Tools\app.exe".to_owned())
+        );
+        // Longest prefix wins when nested.
+        assert_eq!(
+            match_dos_device_mapping(&mappings, r"\Device\HarddiskVolume1\Sub\bin\run.exe"),
+            Some(r"X:\bin\run.exe".to_owned())
+        );
+        // Case-insensitive match.
+        assert_eq!(
+            match_dos_device_mapping(&mappings, r"\device\harddiskvolume1\Windows\curl.exe"),
+            Some(r"C:\Windows\curl.exe".to_owned())
+        );
+        // Unknown device returns None.
+        assert_eq!(
+            match_dos_device_mapping(&mappings, r"\Device\Mup\server\share\app.exe"),
+            None
+        );
     }
 
     #[cfg(unix)]
