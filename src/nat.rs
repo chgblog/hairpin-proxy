@@ -227,7 +227,7 @@ impl NatTable {
 
     /// Reclaims stale entries across three lifecycle stages and expired L1 bypass entries:
     /// - `unaccepted_ttl`: SYN was rewritten but local listener never accepted (e.g. firewall drop)
-    /// - `active_idle_ttl`: safety upper bound for long-idle accepted flows
+    /// - `active_idle_ttl`: safety upper bound for long-idle accepted flows (kept refreshed by proxy TCP keepalive)
     /// - `closed_grace`: short grace period after proxy relay closes so trailing FIN-ACK/RST still reverse-NAT
     pub fn gc(
         &self,
@@ -240,24 +240,35 @@ impl NatTable {
         let active_ms = active_idle_ttl.as_millis() as u64;
         let grace_ms = closed_grace.as_millis() as u64;
 
-        let before = self.map.len() + self.bypass.len();
+        let mut removed = 0usize;
         self.map.retain(|_, v| {
-            let closed_at = v.closed_at_ms.load(Ordering::Acquire);
-            if closed_at != 0 {
-                return now.saturating_sub(closed_at) < grace_ms;
+            let keep = {
+                let closed_at = v.closed_at_ms.load(Ordering::Acquire);
+                if closed_at != 0 {
+                    now.saturating_sub(closed_at) < grace_ms
+                } else {
+                    let idle = now.saturating_sub(v.last_active_ms.load(Ordering::Relaxed));
+                    if v.accepted.load(Ordering::Acquire) {
+                        idle < active_ms
+                    } else {
+                        idle < unaccepted_ms
+                    }
+                }
+            };
+            if !keep {
+                removed += 1;
             }
-            let idle = now.saturating_sub(v.last_active_ms.load(Ordering::Relaxed));
-            if v.accepted.load(Ordering::Acquire) {
-                idle < active_ms
-            } else {
-                idle < unaccepted_ms
-            }
+            keep
         });
-        self.bypass
-            .retain(|_, v| now < v.expires_at_ms.load(Ordering::Acquire));
+        self.bypass.retain(|_, v| {
+            let keep = now < v.expires_at_ms.load(Ordering::Acquire);
+            if !keep {
+                removed += 1;
+            }
+            keep
+        });
 
-        let after = self.map.len() + self.bypass.len();
-        before.saturating_sub(after)
+        removed
     }
 }
 
@@ -464,5 +475,60 @@ mod tests {
         let still_b = table.get_and_touch(&key_b).unwrap();
         assert_eq!(still_b.flow_id, flow_b);
         assert!(!still_b.closed);
+    }
+
+    #[test]
+    fn gc_counts_removals_across_closed_unaccepted_and_bypass_entries() {
+        let table = NatTable::new();
+        let local_ip = Ipv4Addr::new(192, 168, 1, 10);
+        let remote_ip = Ipv4Addr::new(93, 184, 216, 34);
+        let dst = SocketAddrV4::new(remote_ip, 443);
+
+        let k_active = NatKey {
+            local_ip,
+            remote_ip,
+            app_port: 40001,
+        };
+        let k_closed = NatKey {
+            local_ip,
+            remote_ip,
+            app_port: 40002,
+        };
+        let k_unaccepted = NatKey {
+            local_ip,
+            remote_ip,
+            app_port: 40003,
+        };
+        let k_bypass_expired = NatKey {
+            local_ip,
+            remote_ip,
+            app_port: 40004,
+        };
+        let k_bypass_live = NatKey {
+            local_ip,
+            remote_ip,
+            app_port: 40005,
+        };
+
+        table.insert(k_active, dst, 18080);
+        table.mark_accepted(&k_active).unwrap();
+
+        let closed_id = table.insert(k_closed, dst, 18080);
+        table.mark_accepted(&k_closed).unwrap();
+        assert!(table.mark_closed(&k_closed, closed_id));
+
+        table.insert(k_unaccepted, dst, 18080);
+        table.insert_bypass(k_bypass_expired, dst, Duration::ZERO);
+        table.insert_bypass(k_bypass_live, dst, Duration::from_secs(60));
+
+        assert_eq!(
+            table.gc(Duration::ZERO, Duration::from_secs(3600), Duration::ZERO),
+            3
+        );
+        assert!(table.get_and_touch(&k_active).is_some());
+        assert!(table.get_and_touch(&k_closed).is_none());
+        assert!(table.get_and_touch(&k_unaccepted).is_none());
+        assert_eq!(table.lookup_outbound(&k_bypass_expired, dst, true), L1Decision::Miss);
+        assert_eq!(table.lookup_outbound(&k_bypass_live, dst, true), L1Decision::Bypass);
     }
 }

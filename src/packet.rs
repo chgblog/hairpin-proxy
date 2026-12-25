@@ -148,15 +148,35 @@ pub fn recompute_ipv4_and_tcp_checksums(frame: &mut [u8], ip_hdr_len: usize, ip_
 }
 
 fn sum_bytes(data: &[u8]) -> u32 {
-    let mut sum: u32 = 0;
-    let mut chunks = data.chunks_exact(2);
-    for c in &mut chunks {
-        sum += u16::from_be_bytes([c[0], c[1]]) as u32;
+    let mut acc: u64 = 0;
+
+    // Accumulate 8 bytes per iteration as two u32 words into a u64 to eliminate
+    // 64-bit carry-chain dependencies and enable SIMD auto-vectorization while
+    // guaranteeing zero overflow for any IPv4 packet size.
+    let mut chunks8 = data.chunks_exact(8);
+    for c in &mut chunks8 {
+        acc += u32::from_be_bytes([c[0], c[1], c[2], c[3]]) as u64;
+        acc += u32::from_be_bytes([c[4], c[5], c[6], c[7]]) as u64;
     }
-    if let Some(&rem) = chunks.remainder().first() {
-        sum += (rem as u32) << 8;
+
+    let mut rem = chunks8.remainder();
+    if rem.len() >= 4 {
+        acc += u32::from_be_bytes([rem[0], rem[1], rem[2], rem[3]]) as u64;
+        rem = &rem[4..];
     }
-    sum
+    if rem.len() >= 2 {
+        acc += u16::from_be_bytes([rem[0], rem[1]]) as u64;
+        rem = &rem[2..];
+    }
+    if let Some(&last) = rem.first() {
+        acc += (last as u64) << 8;
+    }
+
+    // Fold 64-bit accumulator down to <= 0x1_0001 so callers can safely add an initial u32 sum.
+    acc = (acc & 0xffff_ffff) + (acc >> 32);
+    acc = (acc & 0xffff) + (acc >> 16);
+    acc = (acc & 0xffff) + (acc >> 16);
+    acc as u32
 }
 
 fn internet_checksum(data: &[u8], initial: u32) -> u16 {
@@ -170,6 +190,21 @@ fn internet_checksum(data: &[u8], initial: u32) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn internet_checksum_u16_ref(data: &[u8], initial: u32) -> u16 {
+        let mut sum = initial;
+        let mut chunks = data.chunks_exact(2);
+        for c in &mut chunks {
+            sum += u16::from_be_bytes([c[0], c[1]]) as u32;
+        }
+        if let Some(&rem) = chunks.remainder().first() {
+            sum += (rem as u32) << 8;
+        }
+        while (sum >> 16) != 0 {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        !(sum as u16)
+    }
 
     fn build_tcp_frame(payload: &[u8], flags: u8, pad_to_min_eth: bool) -> Vec<u8> {
         let ip_total_len = 20 + 20 + payload.len();
@@ -276,6 +311,46 @@ mod tests {
             0
         );
         assert_eq!(verify_tcp_checksum(&frame, 20, 47), 0);
+    }
+
+    #[test]
+    fn fast_checksum_matches_u16_reference_across_lengths_and_all_ff() {
+        for len in (0..=64).chain([1459, 1460, 1500, 4097]) {
+            let data: Vec<u8> = (0..len)
+                .map(|i| ((i * 73 + 19) & 0xff) as u8)
+                .collect();
+            assert_eq!(
+                internet_checksum(&data, 0),
+                internet_checksum_u16_ref(&data, 0),
+                "mismatch at len={len} with initial=0"
+            );
+            assert_eq!(
+                internet_checksum(&data, 0x1_2345),
+                internet_checksum_u16_ref(&data, 0x1_2345),
+                "mismatch at len={len} with initial=0x1_2345"
+            );
+        }
+
+        // Maximum carry stress: all-0xFF payload with large pseudo-header initial sum
+        let all_ff = vec![0xffu8; 4097];
+        let pseudo_max = sum_bytes(&[0xffu8; 12]);
+        assert_eq!(
+            internet_checksum(&all_ff, pseudo_max),
+            internet_checksum_u16_ref(&all_ff, pseudo_max)
+        );
+
+        // Full MTU TCP frame rewrite roundtrip
+        let payload: Vec<u8> = (0..1460).map(|i| (i & 0xff) as u8).collect();
+        let mut frame = build_tcp_frame(&payload, TCP_FLAG_ACK, false);
+        let ParseResult::Tcp(meta) = parse_ipv4_tcp(&frame) else {
+            panic!("expected valid MTU TCP frame");
+        };
+        rewrite_forward_hairpin(&mut frame, &meta, 18080);
+        assert_eq!(
+            internet_checksum(&frame[ETH_HDR_LEN..ETH_HDR_LEN + 20], 0),
+            0
+        );
+        assert_eq!(verify_tcp_checksum(&frame, 20, 40 + 1460), 0);
     }
 
     #[test]

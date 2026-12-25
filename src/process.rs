@@ -286,6 +286,20 @@ pub struct PrecomputedDecision {
     pub reason: RuleMatchReason,
 }
 
+/// Pre-tokenized path-aware glob element stored inside [`ProcessRule::Glob`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GlobToken {
+    /// `**\` — matches zero or more directory segments (ending at a `\` boundary).
+    DoubleStarSlash,
+    /// `**` — matches any zero or more characters including `\`.
+    DoubleStar,
+    /// `*` — matches zero or more characters within a single path segment (never `\`).
+    Star,
+    /// `?` — matches any single character except `\`.
+    Question,
+    Literal(char),
+}
+
 /// Structured process matching rule supporting exact full paths, directory prefixes,
 /// `*` / `?` / `**` globs, and bare executable basenames (case-insensitive on Windows paths).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -294,9 +308,9 @@ pub enum ProcessRule {
     ExactPath(String),
     /// Normalized directory prefix ending with `\`, e.g. `d:\worktools\`
     DirPrefix(String),
-    /// Glob pattern with `*` (single segment), `?` (single char), and `**` (recursive across `\`)
+    /// Pre-tokenized glob pattern with `*` (single segment), `?` (single char), and `**` (recursive across `\`)
     Glob {
-        pattern: String,
+        tokens: Vec<GlobToken>,
         match_full_path: bool,
     },
     /// Exact executable basename, e.g. `curl.exe`
@@ -317,8 +331,9 @@ impl ProcessRule {
         if normalized.contains('*') || normalized.contains('?') {
             let pattern = canonicalize_glob_prefix(&normalized).to_lowercase();
             let match_full_path = pattern.contains('\\');
+            let tokens = tokenize_glob(&pattern);
             return Some(Self::Glob {
-                pattern,
+                tokens,
                 match_full_path,
             });
         }
@@ -354,13 +369,13 @@ impl ProcessRule {
             Self::ExactPath(path) => info.image_path_lower == *path,
             Self::DirPrefix(dir) => info.image_path_lower.starts_with(dir),
             Self::Glob {
-                pattern,
+                tokens,
                 match_full_path,
             } => {
                 if *match_full_path {
-                    glob_match(pattern, &info.image_path_lower)
+                    glob_match_tokens(tokens, &info.image_path_lower)
                 } else {
-                    glob_match(pattern, &info.exe_name_lower)
+                    glob_match_tokens(tokens, &info.exe_name_lower)
                 }
             }
             Self::ExeName(exe) => info.exe_name_lower == *exe,
@@ -374,13 +389,13 @@ impl ProcessRule {
             Self::ExactPath(path) => lower == *path,
             Self::DirPrefix(dir) => lower.starts_with(dir),
             Self::Glob {
-                pattern,
+                tokens,
                 match_full_path,
             } => {
                 if *match_full_path {
-                    glob_match(pattern, &lower)
+                    glob_match_tokens(tokens, &lower)
                 } else {
-                    glob_match(pattern, exe)
+                    glob_match_tokens(tokens, exe)
                 }
             }
             Self::ExeName(name) => exe == name,
@@ -406,19 +421,6 @@ fn canonicalize_glob_prefix(normalized_glob: &str) -> String {
     }
     resolved.push_str(rest);
     resolved
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum GlobToken {
-    /// `**\` — matches zero or more directory segments (ending at a `\` boundary).
-    DoubleStarSlash,
-    /// `**` — matches any zero or more characters including `\`.
-    DoubleStar,
-    /// `*` — matches zero or more characters within a single path segment (never `\`).
-    Star,
-    /// `?` — matches any single character except `\`.
-    Question,
-    Literal(char),
 }
 
 fn tokenize_glob(pattern: &str) -> Vec<GlobToken> {
@@ -454,14 +456,7 @@ fn tokenize_glob(pattern: &str) -> Vec<GlobToken> {
     tokens
 }
 
-/// Linear-space O(P*T) path-aware glob matcher for Windows normalized paths (`\` separator):
-/// - `*` matches 0+ chars within a single path segment (does NOT cross `\`)
-/// - `?` matches 1 char (not `\`)
-/// - `**` matches 0+ chars across directory boundaries (including `\`)
-/// - `**\` matches 0 or more intermediate directories (so `d:\work\**\*.exe` matches both
-///   `d:\work\a.exe` and `d:\work\sub\dir\a.exe`).
-pub fn glob_match(pattern: &str, text: &str) -> bool {
-    let tokens = tokenize_glob(pattern);
+fn glob_match_tokens(tokens: &[GlobToken], text: &str) -> bool {
     let t: Vec<char> = text.chars().collect();
     let n = t.len();
 
@@ -469,7 +464,7 @@ pub fn glob_match(pattern: &str, text: &str) -> bool {
     let mut curr = vec![false; n + 1];
     prev[0] = true;
 
-    for tok in tokens {
+    for &tok in tokens {
         curr.fill(false);
         match tok {
             GlobToken::Literal(c) => {
@@ -528,6 +523,17 @@ pub fn glob_match(pattern: &str, text: &str) -> bool {
     }
 
     prev[n]
+}
+
+/// Linear-space O(P*T) path-aware glob matcher for Windows normalized paths (`\` separator):
+/// - `*` matches 0+ chars within a single path segment (does NOT cross `\`)
+/// - `?` matches 1 char (not `\`)
+/// - `**` matches 0+ chars across directory boundaries (including `\`)
+/// - `**\` matches 0 or more intermediate directories (so `d:\work\**\*.exe` matches both
+///   `d:\work\a.exe` and `d:\work\sub\dir\a.exe`).
+pub fn glob_match(pattern: &str, text: &str) -> bool {
+    let tokens = tokenize_glob(pattern);
+    glob_match_tokens(&tokens, text)
 }
 
 #[derive(Debug, Clone)]
@@ -1412,6 +1418,39 @@ mod tests {
         assert!(matches!(exe, ProcessRule::ExeName(_)));
         assert!(exe.matches_path_str(r"C:\Windows\System32\curl.exe"));
         assert!(!exe.matches_path_str(r"C:\Windows\System32\mycurl.exe"));
+    }
+
+    #[test]
+    fn glob_rule_precomputes_tokens_at_parse_time() {
+        let rule = ProcessRule::parse(r"D:\WorkTools\**\bin\app-?.exe").unwrap();
+        match &rule {
+            ProcessRule::Glob {
+                tokens,
+                match_full_path,
+            } => {
+                assert!(*match_full_path);
+                assert!(tokens.contains(&GlobToken::DoubleStarSlash));
+                assert!(tokens.contains(&GlobToken::Question));
+            }
+            other => panic!("expected ProcessRule::Glob, got {other:?}"),
+        }
+        assert!(rule.matches_path_str(r"d:\worktools\bin\app-1.exe"));
+        assert!(rule.matches_path_str(r"d:\worktools\a\b\bin\app-z.exe"));
+        assert!(!rule.matches_path_str(r"d:\worktools\a\b\bin\app-12.exe"));
+        assert!(!rule.matches_path_str(r"d:\worktools\a\b\bin\app-\.exe"));
+
+        // Basename-only glob sets match_full_path = false
+        let base_glob = ProcessRule::parse("clash-*.exe").unwrap();
+        assert!(matches!(
+            base_glob,
+            ProcessRule::Glob {
+                match_full_path: false,
+                ..
+            }
+        ));
+        assert!(base_glob.matches_path_str(r"C:\Proxy\clash-verge.exe"));
+        assert!(!base_glob.matches_path_str(r"C:\clash-dir\curl.exe"));
+        assert!(glob_match(r"d:\work\**\*.exe", r"d:\work\sub\a.exe"));
     }
 
     #[test]
