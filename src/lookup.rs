@@ -308,7 +308,8 @@ fn evaluate_owner_without_etw<P: ProcessTableProvider>(
             let child = chain.last().unwrap();
             let ppid = child.ppid;
             let child_ct = child.create_time;
-            if ppid == 0 || ppid == child.pid || !seen_pids.insert(ppid) {
+            // Stop at System Idle (0), System (4), self-parent, or cycles to avoid useless OpenProcess(4) calls.
+            if ppid == 0 || ppid == 4 || ppid == child.pid || !seen_pids.insert(ppid) {
                 break;
             }
 

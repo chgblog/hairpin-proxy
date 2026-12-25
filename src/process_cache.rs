@@ -453,7 +453,7 @@ impl ProcessCache {
             pid,
             create_time: active_ct,
         };
-        let cached = self.records.get(&key).map(|e| e.clone());
+        let cached = self.records.get(&key).map(|e| e.value().clone());
         let Some(rec) = cached else {
             self.evict_pid(pid);
             self.cache_misses.fetch_add(1, Ordering::Relaxed);
@@ -1574,7 +1574,7 @@ mod tests {
 
     #[test]
     fn non_etw_verified_lookup_evicts_on_pid_reuse_and_expiry() {
-        let cache = ProcessCache::with_no_etw_ttl(Duration::from_millis(50));
+        let cache = ProcessCache::with_no_etw_ttl(Duration::from_millis(30));
         assert!(!cache.is_etw_active());
 
         cache.upsert_ephemeral(ProcessInfo::new(
@@ -1601,7 +1601,7 @@ mod tests {
             2000,
             r"C:\Proxy\clash-verge.exe".to_owned(),
         ));
-        std::thread::sleep(Duration::from_millis(60));
+        std::thread::sleep(Duration::from_millis(80));
         assert!(cache.get_verified_for_non_etw(4200, |_| Some(2000)).is_none());
         assert!(cache.is_empty());
     }
@@ -1624,7 +1624,7 @@ mod tests {
         assert_eq!(cache.len(), 2);
 
         // Never call mark_exited(); wait past TTL and run gc_exited with a long exit grace.
-        std::thread::sleep(Duration::from_millis(45));
+        std::thread::sleep(Duration::from_millis(80));
         let removed = cache.gc_exited(Duration::from_secs(60));
         assert_eq!(removed, 2);
         assert!(cache.is_empty());
