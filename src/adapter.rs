@@ -379,7 +379,6 @@ mod win_adapters {
         NdisPhysicalMediumNative802_11, NdisPhysicalMediumWirelessLan,
     };
     use windows::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
-    use windows::Win32::System::Threading::SetEvent;
 
     struct IpHelperAdapterMeta {
         guid: Option<String>,
@@ -677,18 +676,13 @@ mod win_adapters {
 
     struct NotifyContext {
         dirty: Arc<AtomicBool>,
-        event_raw: usize,
-        event_alive: Arc<AtomicBool>,
+        wake: Box<dyn Fn() + Send + Sync>,
     }
 
     impl NotifyContext {
         fn signal(&self) {
             self.dirty.store(true, Ordering::Release);
-            if self.event_alive.load(Ordering::Acquire) {
-                unsafe {
-                    let _ = SetEvent(HANDLE(self.event_raw as *mut c_void));
-                }
-            }
+            (self.wake)();
         }
     }
 
@@ -723,15 +717,13 @@ mod win_adapters {
     }
 
     impl NetworkChangeMonitor {
-        pub fn start(
-            dirty: Arc<AtomicBool>,
-            event_raw: usize,
-            event_alive: Arc<AtomicBool>,
-        ) -> Result<Self> {
+        pub fn start<F>(dirty: Arc<AtomicBool>, wake: F) -> Result<Self>
+        where
+            F: Fn() + Send + Sync + 'static,
+        {
             let ctx = Arc::new(NotifyContext {
                 dirty,
-                event_raw,
-                event_alive,
+                wake: Box::new(wake),
             });
             let ctx_ptr = Arc::into_raw(ctx);
 

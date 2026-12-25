@@ -20,7 +20,7 @@ use ndisapi::{
 use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
 use windows::core::PCWSTR;
@@ -64,6 +64,62 @@ pub fn list_adapters() -> Result<()> {
     Ok(())
 }
 
+/// `Send` wrapper around a Win32 Event `HANDLE` (`HANDLE(*mut c_void)` is `!Send` in `windows` 0.62).
+#[derive(Clone, Copy)]
+struct SendHandle(HANDLE);
+
+// SAFETY: Win32 Event handles are process-wide kernel handles; signaling (`SetEvent`) and closing
+// (`CloseHandle`) from different threads are safe when serialized by `SharedEventHandle`'s `Mutex`.
+unsafe impl Send for SendHandle {}
+
+/// Mutex-guarded, close-once wrapper around a Win32 Event `HANDLE`.
+///
+/// Serializes `SetEvent` (`signal`) and `CloseHandle` (`close`) under the same
+/// `Mutex<Option<SendHandle>>`, eliminating the TOCTOU Use-After-Close race where a `ctrlc`
+/// handler (or background wake callback) could pass an `AtomicBool` liveness check and then call
+/// `SetEvent` after `MultiAdapterGuard::drop` has closed (or the OS has recycled) the handle.
+struct SharedEventHandle {
+    inner: Mutex<Option<SendHandle>>,
+}
+
+impl SharedEventHandle {
+    fn new(handle: HANDLE) -> Self {
+        Self {
+            inner: Mutex::new(Some(SendHandle(handle))),
+        }
+    }
+
+    fn signal_checked(&self) -> Option<windows::core::Result<()>> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let handle = (*guard)?;
+        Some(unsafe { SetEvent(handle.0) })
+    }
+
+    /// Signals the event if it is still open. Returns `true` if `SetEvent` was invoked.
+    fn signal(&self) -> bool {
+        self.signal_checked().is_some()
+    }
+
+    /// Closes the underlying `HANDLE` at most once under the lock.
+    fn close(&self) -> bool {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(handle) = guard.take() {
+            unsafe {
+                let _ = CloseHandle(handle.0);
+            }
+            true
+        } else {
+            false
+        }
+    }
+}
+
+impl Drop for SharedEventHandle {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
 struct AttachedAdapter {
     handle: HANDLE,
     friendly_name: String,
@@ -74,18 +130,21 @@ struct MultiAdapterGuard<'a> {
     driver: &'a Ndisapi,
     attached: HashMap<usize, AttachedAdapter>,
     warned_conflicts: HashSet<usize>,
-    event: HANDLE,
-    event_alive: Arc<AtomicBool>,
+    /// Raw event handle valid for the entire lifetime of this guard (closed only in `Drop`
+    /// after every attached adapter has detached its packet event).
+    event_raw: HANDLE,
+    /// Shared mutex-guarded owner synchronized with `ctrlc`, L2 lookup, and network monitor.
+    event: Arc<SharedEventHandle>,
 }
 
 impl<'a> MultiAdapterGuard<'a> {
-    fn new(driver: &'a Ndisapi, event: HANDLE, event_alive: Arc<AtomicBool>) -> Self {
+    fn new(driver: &'a Ndisapi, event_raw: HANDLE, event: Arc<SharedEventHandle>) -> Self {
         Self {
             driver,
             attached: HashMap::new(),
             warned_conflicts: HashSet::new(),
+            event_raw,
             event,
-            event_alive,
         }
     }
 
@@ -168,7 +227,7 @@ impl<'a> MultiAdapterGuard<'a> {
             }
 
             // Hairpin NAT only needs outbound (OnSend) interception; inbound traffic stays in kernel space.
-            if let Err(err) = self.driver.set_packet_event(handle, self.event) {
+            if let Err(err) = self.driver.set_packet_event(handle, self.event_raw) {
                 if selection.is_auto() {
                     if self.warned_conflicts.insert(target.handle_raw) {
                         warn!(
@@ -227,14 +286,11 @@ impl<'a> MultiAdapterGuard<'a> {
 
 impl Drop for MultiAdapterGuard<'_> {
     fn drop(&mut self) {
-        self.event_alive.store(false, Ordering::SeqCst);
         let handles: Vec<usize> = self.attached.keys().copied().collect();
         for h in handles {
             self.detach_handle(h);
         }
-        unsafe {
-            let _ = CloseHandle(self.event);
-        }
+        self.event.close();
     }
 }
 
@@ -444,14 +500,15 @@ pub fn run_packet_loop(
         .map_err(|e| anyhow!("failed to open WinpkFilter driver (NDISRD): {e}"))?;
 
     let event = unsafe { CreateEventW(None, true, false, PCWSTR::null())? };
-    let event_alive = Arc::new(AtomicBool::new(true));
-    let event_raw = event.0 as usize;
+    let shared_event = Arc::new(SharedEventHandle::new(event));
 
     // IMPORTANT: Rust drops locals in reverse declaration order:
     // 1. `lookup` joins the L2 lookup thread
     // 2. `_net_monitor` cancels Windows IP Helper change notifications and waits for callbacks
-    // 3. `guard` sets `event_alive = false`, detaches all adapters, and calls `CloseHandle(event)`
-    let mut guard = MultiAdapterGuard::new(&driver, event, Arc::clone(&event_alive));
+    // 3. `guard` detaches all adapters and atomically closes `shared_event` under its mutex,
+    //    preventing any concurrent or late `ctrlc` / callback from invoking `SetEvent` on a
+    //    closed (or OS-recycled) HANDLE.
+    let mut guard = MultiAdapterGuard::new(&driver, event, Arc::clone(&shared_event));
 
     guard.reconcile(&cfg.adapter_selection, cfg.force)?;
     if guard.attached_count() == 0 {
@@ -466,11 +523,10 @@ pub fn run_packet_loop(
 
     let topology_dirty = Arc::new(AtomicBool::new(false));
     let _net_monitor = if cfg.adapter_selection.is_auto() {
-        match NetworkChangeMonitor::start(
-            Arc::clone(&topology_dirty),
-            event_raw,
-            Arc::clone(&event_alive),
-        ) {
+        let wake_net = Arc::clone(&shared_event);
+        match NetworkChangeMonitor::start(Arc::clone(&topology_dirty), move || {
+            wake_net.signal();
+        }) {
             Ok(mon) => {
                 info!(
                     "dynamic multi-adapter hot-switch monitor active (NotifyIpInterfaceChange + NotifyUnicastIpAddressChange)"
@@ -490,14 +546,10 @@ pub fn run_packet_loop(
     };
 
     let running_ctrlc = Arc::clone(&running);
-    let event_alive_ctrlc = Arc::clone(&event_alive);
+    let wake_ctrlc = Arc::clone(&shared_event);
     let _ = ctrlc::set_handler(move || {
         running_ctrlc.store(false, Ordering::SeqCst);
-        if event_alive_ctrlc.load(Ordering::SeqCst) {
-            unsafe {
-                let _ = SetEvent(HANDLE(event_raw as *mut core::ffi::c_void));
-            }
-        }
+        wake_ctrlc.signal();
     });
 
     let lookup_cfg = LookupConfig {
@@ -505,13 +557,14 @@ pub fn run_packet_loop(
         max_pending_age: PENDING_TIMEOUT,
         ..LookupConfig::new(cfg.base_port, cfg.shards)
     };
+    let wake_lookup = Arc::clone(&shared_event);
     let mut lookup = CoalescedLookupEngine::spawn(
         lookup_cfg,
         matcher,
         Arc::clone(&process_cache),
         WindowsProcessTableProvider::default(),
-        move || unsafe {
-            let _ = SetEvent(HANDLE(event_raw as *mut core::ffi::c_void));
+        move || {
+            wake_lookup.signal();
         },
     )?;
 
@@ -1304,5 +1357,69 @@ mod tests {
         );
         assert_eq!(yielded, InnerLoopExit::Yielded);
         assert_eq!(topo_batches.get(), 2);
+    }
+
+    #[test]
+    fn shared_event_handle_signal_before_and_after_close_is_safe_and_idempotent() {
+        use windows::Win32::Foundation::WAIT_OBJECT_0;
+
+        let raw = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }
+            .expect("CreateEventW should succeed");
+        let event = Arc::new(SharedEventHandle::new(raw));
+
+        // Initially unsignaled.
+        assert_ne!(unsafe { WaitForSingleObject(raw, 0) }, WAIT_OBJECT_0);
+
+        // Signaling while open succeeds and sets the Win32 event.
+        assert_eq!(event.signal_checked().map(|r| r.is_ok()), Some(true));
+        assert_eq!(unsafe { WaitForSingleObject(raw, 0) }, WAIT_OBJECT_0);
+
+        // Closing closes the handle once; repeated closes and post-close signals are no-ops.
+        assert!(event.close());
+        assert!(!event.close());
+        assert!(event.signal_checked().is_none());
+        assert!(!event.signal());
+    }
+
+    #[test]
+    fn shared_event_handle_concurrent_signal_and_close_never_uses_after_close() {
+        use std::sync::Barrier;
+        use std::thread;
+
+        // Stress-test the exact race between `ctrlc::set_handler` (`signal`) and
+        // `MultiAdapterGuard::drop` (`close`): every `SetEvent` call must either observe
+        // `Ok(())` strictly before `CloseHandle`, or be skipped (`None`) after `close()`.
+        for _ in 0..64 {
+            let raw = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }
+                .expect("CreateEventW should succeed");
+            let event = Arc::new(SharedEventHandle::new(raw));
+            let barrier = Arc::new(Barrier::new(4));
+
+            let mut workers = Vec::with_capacity(3);
+            for _ in 0..3 {
+                let ev = Arc::clone(&event);
+                let b = Arc::clone(&barrier);
+                workers.push(thread::spawn(move || {
+                    b.wait();
+                    for _ in 0..64 {
+                        match ev.signal_checked() {
+                            Some(res) => assert!(
+                                res.is_ok(),
+                                "SetEvent failed with closed/invalid handle: {res:?}"
+                            ),
+                            None => break,
+                        }
+                    }
+                }));
+            }
+
+            barrier.wait();
+            assert!(event.close());
+
+            for w in workers {
+                w.join().expect("signal worker panicked");
+            }
+            assert!(event.signal_checked().is_none());
+        }
     }
 }
