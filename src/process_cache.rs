@@ -1,4 +1,5 @@
 use crate::process::{PrecomputedDecision, RuleMatcher};
+use dashmap::mapref::entry::Entry;
 use dashmap::DashMap;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -208,19 +209,30 @@ impl ProcessCache {
         let create_time = info.create_time;
         let is_active = info.exited_at.is_none();
 
-        // Preserve any already-recorded exited_at / decision if an older out-of-order refresh arrives.
-        if let Some(existing) = self.records.get(&key) {
-            if existing.info.exited_at.is_some() && is_active {
-                return;
+        // Atomically preserve any already-recorded `exited_at` if an older out-of-order refresh arrives.
+        let inserted = match self.records.entry(key) {
+            Entry::Occupied(mut occ) => {
+                if occ.get().info.exited_at.is_some() && is_active {
+                    false
+                } else {
+                    occ.insert(CacheRecord {
+                        info,
+                        cached_at: Instant::now(),
+                    });
+                    true
+                }
             }
+            Entry::Vacant(vac) => {
+                vac.insert(CacheRecord {
+                    info,
+                    cached_at: Instant::now(),
+                });
+                true
+            }
+        };
+        if !inserted {
+            return;
         }
-        self.records.insert(
-            key,
-            CacheRecord {
-                info,
-                cached_at: Instant::now(),
-            },
-        );
 
         {
             let mut times = self.pid_history.entry(pid).or_default();
@@ -230,13 +242,16 @@ impl ProcessCache {
         }
 
         if is_active {
-            match self.active_pid.get(&pid).map(|v| *v) {
-                Some(existing_ct)
-                    if existing_ct != 0 && create_time != 0 && create_time < existing_ct => {}
-                _ => {
-                    self.active_pid.insert(pid, create_time);
-                }
-            }
+            self.active_pid
+                .entry(pid)
+                .and_modify(|existing_ct| {
+                    let older =
+                        *existing_ct != 0 && create_time != 0 && create_time < *existing_ct;
+                    if !older {
+                        *existing_ct = create_time;
+                    }
+                })
+                .or_insert(create_time);
         }
     }
 
@@ -392,14 +407,10 @@ impl ProcessCache {
         }
 
         if marked {
-            let remove_active = self
-                .active_pid
-                .get(&pid)
-                .map(|ct| *ct == target_ct || (*ct == 0 && create_time != 0))
-                .unwrap_or(false);
-            if remove_active {
-                self.active_pid.remove(&pid);
-            }
+            // Atomic remove_if prevents TOCTOU deletion if a reused PID was inserted concurrently.
+            self.active_pid.remove_if(&pid, |_, ct| {
+                *ct == target_ct || (*ct == 0 && create_time != 0)
+            });
         }
     }
 
@@ -637,22 +648,14 @@ impl ProcessCache {
     }
 
     fn prune_secondary_indices_for_key(&self, key: ProcessKey) {
-        let mut empty_history = false;
-        if let Some(mut times) = self.pid_history.get_mut(&key.pid) {
+        // Atomic shard-locked retain + empty-removal prevents TOCTOU loss of a concurrently
+        // inserted reused PID between unlocking `get_mut`/`get` and calling `remove`.
+        self.pid_history.remove_if_mut(&key.pid, |_, times| {
             times.retain(|&ct| ct != key.create_time);
-            empty_history = times.is_empty();
-        }
-        if empty_history {
-            self.pid_history.remove(&key.pid);
-        }
-        let stale_active = self
-            .active_pid
-            .get(&key.pid)
-            .map(|ct| *ct == key.create_time)
-            .unwrap_or(false);
-        if stale_active {
-            self.active_pid.remove(&key.pid);
-        }
+            times.is_empty()
+        });
+        self.active_pid
+            .remove_if(&key.pid, |_, ct| *ct == key.create_time);
     }
 
     /// Reclaims exited `(PID, CreateTime)` records older than `grace` and prunes secondary indices.
@@ -2029,6 +2032,82 @@ mod tests {
             match_dos_device_mapping(&mappings, r"\Device\Mup\server\share\app.exe"),
             None
         );
+    }
+
+    #[test]
+    fn concurrent_gc_exited_and_mark_exited_never_drop_reused_pid_indices() {
+        use std::sync::Arc;
+        use std::thread;
+
+        let cache = Arc::new(ProcessCache::new());
+        cache.set_etw_active(true);
+
+        let pids: Vec<u32> = (4000..4016).collect();
+        let rounds = 400u64;
+        let done = Arc::new(AtomicBool::new(false));
+
+        let mut gc_handles = Vec::new();
+        for _ in 0..2 {
+            let c = Arc::clone(&cache);
+            let d = Arc::clone(&done);
+            gc_handles.push(thread::spawn(move || {
+                while !d.load(Ordering::Acquire) {
+                    let _ = c.gc_exited(Duration::ZERO);
+                    thread::yield_now();
+                }
+            }));
+        }
+
+        // Simulate high-speed PID reuse: old incarnation exits while a new incarnation starts on
+        // the same PID and GC concurrently prunes exited entries.
+        for &pid in &pids {
+            cache.record_etw_start(ProcessInfo::new(
+                pid,
+                4,
+                1,
+                format!(r"C:\Apps\proc_{pid}_1.exe"),
+            ));
+        }
+
+        for r in 2..=rounds {
+            for &pid in &pids {
+                cache.mark_exited(pid, r - 1);
+                cache.record_etw_start(ProcessInfo::new(
+                    pid,
+                    4,
+                    r,
+                    format!(r"C:\Apps\proc_{pid}_{r}.exe"),
+                ));
+            }
+        }
+
+        done.store(true, Ordering::Release);
+        for h in gc_handles {
+            h.join().unwrap();
+        }
+
+        // Final sweep should reclaim any remaining exited records while keeping every active latest
+        // incarnation intact across `records`, `active_pid`, and `pid_history`.
+        let _ = cache.gc_exited(Duration::ZERO);
+        for &pid in &pids {
+            let active = cache
+                .get_active(pid)
+                .unwrap_or_else(|| panic!("active_pid lost for reused PID {pid}"));
+            assert_eq!(active.create_time, rounds);
+
+            let by_conn = cache
+                .get_for_connection(pid, rounds + 10)
+                .unwrap_or_else(|| panic!("get_for_connection lost for reused PID {pid}"));
+            assert_eq!(by_conn.create_time, rounds);
+
+            let history = cache
+                .pid_history
+                .get(&pid)
+                .unwrap_or_else(|| panic!("pid_history lost for reused PID {pid}"));
+            assert_eq!(*history, vec![rounds]);
+        }
+        assert_eq!(cache.len(), pids.len());
+        assert_eq!(cache.stats().active_pids, pids.len());
     }
 
     #[cfg(unix)]
