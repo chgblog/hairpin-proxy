@@ -1,13 +1,22 @@
 use crate::nat::{NatKey, NatTable};
 use anyhow::{anyhow, Context, Result};
+use socket2::{SockRef, TcpKeepalive};
 use std::net::{SocketAddr, SocketAddrV4};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::oneshot;
 use tracing::{debug, info, warn};
 
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Idle interval before the OS sends the first TCP keepalive probe (well below the 3600s NAT idle TTL).
+const TCP_KEEPALIVE_TIME: Duration = Duration::from_secs(60);
+/// Interval between subsequent TCP keepalive probes when unacknowledged.
+const TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+/// Per-operation read/write idle timeout applied to the remaining open direction after one side half-closes.
+const HALF_CLOSE_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const RELAY_BUF_SIZE: usize = 8 * 1024;
 
 struct NatCloseGuard {
     nat: Arc<NatTable>,
@@ -19,6 +28,22 @@ impl Drop for NatCloseGuard {
     fn drop(&mut self) {
         self.nat.mark_closed(&self.key, self.flow_id);
     }
+}
+
+fn configure_tcp_socket(stream: &TcpStream) {
+    let _ = stream.set_nodelay(true);
+    if let Err(err) = enable_tcp_keepalive(stream) {
+        debug!("failed to enable TCP keepalive: {err}");
+    }
+}
+
+fn enable_tcp_keepalive(stream: &TcpStream) -> std::io::Result<()> {
+    let sock_ref = SockRef::from(stream);
+    sock_ref.set_keepalive(true)?;
+    let keepalive = TcpKeepalive::new()
+        .with_time(TCP_KEEPALIVE_TIME)
+        .with_interval(TCP_KEEPALIVE_INTERVAL);
+    sock_ref.set_tcp_keepalive(&keepalive)
 }
 
 pub async fn spawn_sharded_listeners(
@@ -68,7 +93,7 @@ async fn handle_client(
     upstream_socks5: Option<SocketAddrV4>,
     nat: Arc<NatTable>,
 ) -> Result<()> {
-    let _ = client.set_nodelay(true);
+    configure_tcp_socket(&client);
 
     let (SocketAddr::V4(peer_v4), SocketAddr::V4(local_v4)) = (peer, client.local_addr()?) else {
         return Err(anyhow!("non-IPv4 connection ignored"));
@@ -116,10 +141,127 @@ async fn handle_client(
             .await
             .context("direct connect timeout")??,
     };
-    let _ = upstream.set_nodelay(true);
+    configure_tcp_socket(&upstream);
 
-    tokio::io::copy_bidirectional(&mut client, &mut upstream).await?;
+    relay_bidirectional(&mut client, &mut upstream, HALF_CLOSE_IDLE_TIMEOUT).await?;
     Ok(())
+}
+
+/// Relays data bidirectionally between `client` and `upstream`, preserving half-close semantics
+/// while bounding the remaining direction with a per-I/O idle timeout once the opposite side sends EOF.
+async fn relay_bidirectional(
+    client: &mut TcpStream,
+    upstream: &mut TcpStream,
+    half_close_timeout: Duration,
+) -> std::io::Result<(u64, u64)> {
+    let (mut c_read, mut c_write) = client.split();
+    let (mut u_read, mut u_write) = upstream.split();
+
+    let (c_eof_tx, c_eof_rx) = oneshot::channel();
+    let (u_eof_tx, u_eof_rx) = oneshot::channel();
+
+    let c_to_u = copy_half_with_timeout(
+        &mut c_read,
+        &mut u_write,
+        u_eof_rx,
+        c_eof_tx,
+        half_close_timeout,
+    );
+    let u_to_c = copy_half_with_timeout(
+        &mut u_read,
+        &mut c_write,
+        c_eof_rx,
+        u_eof_tx,
+        half_close_timeout,
+    );
+
+    tokio::try_join!(c_to_u, u_to_c)
+}
+
+async fn copy_half_with_timeout<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    mut peer_closed_rx: oneshot::Receiver<()>,
+    self_closed_tx: oneshot::Sender<()>,
+    half_close_timeout: Duration,
+) -> std::io::Result<u64>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut buf = vec![0u8; RELAY_BUF_SIZE];
+    let mut total = 0u64;
+    let mut peer_closed = false;
+
+    loop {
+        let n = if peer_closed {
+            tokio::time::timeout(half_close_timeout, reader.read(&mut buf))
+                .await
+                .map_err(|_| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "half-closed peer read timed out",
+                    )
+                })??
+        } else {
+            tokio::select! {
+                biased;
+                res = reader.read(&mut buf) => res?,
+                _ = &mut peer_closed_rx => {
+                    peer_closed = true;
+                    continue;
+                }
+            }
+        };
+
+        if n == 0 {
+            if peer_closed {
+                tokio::time::timeout(half_close_timeout, writer.shutdown())
+                    .await
+                    .map_err(|_| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "half-closed peer shutdown timed out",
+                        )
+                    })??;
+            } else {
+                writer.shutdown().await?;
+            }
+            let _ = self_closed_tx.send(());
+            return Ok(total);
+        }
+
+        let mut written = 0usize;
+        while written < n {
+            let step = if peer_closed {
+                tokio::time::timeout(half_close_timeout, writer.write(&buf[written..n]))
+                    .await
+                    .map_err(|_| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "half-closed peer write timed out",
+                        )
+                    })??
+            } else {
+                tokio::select! {
+                    biased;
+                    res = writer.write(&buf[written..n]) => res?,
+                    _ = &mut peer_closed_rx => {
+                        peer_closed = true;
+                        continue;
+                    }
+                }
+            };
+            if step == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "failed to write whole buffer to peer",
+                ));
+            }
+            written += step;
+        }
+        total += n as u64;
+    }
 }
 
 /// Minimal RFC 1928 no-auth SOCKS5 TCP CONNECT
@@ -178,6 +320,13 @@ mod tests {
     use super::*;
     use std::net::Ipv4Addr;
 
+    async fn connected_tcp_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (client, server) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        (client.unwrap(), server.unwrap().0)
+    }
+
     #[test]
     fn close_guard_drop_only_closes_matching_flow_id() {
         let nat = Arc::new(NatTable::new());
@@ -218,5 +367,89 @@ mod tests {
         let snap_after_b = nat.get_and_touch(&key).unwrap();
         assert_eq!(snap_after_b.flow_id, entry_b.flow_id);
         assert!(snap_after_b.closed);
+    }
+
+    #[tokio::test]
+    async fn enable_tcp_keepalive_sets_socket_option() {
+        let (client, _server) = connected_tcp_pair().await;
+        enable_tcp_keepalive(&client).unwrap();
+        assert!(SockRef::from(&client).keepalive().unwrap());
+    }
+
+    #[tokio::test]
+    async fn relay_bidirectional_preserves_half_close_streaming_without_data_loss() {
+        let (mut app, mut proxy_client) = connected_tcp_pair().await;
+        let (mut proxy_upstream, mut remote) = connected_tcp_pair().await;
+
+        let relay_task = tokio::spawn(async move {
+            relay_bidirectional(
+                &mut proxy_client,
+                &mut proxy_upstream,
+                Duration::from_millis(200),
+            )
+            .await
+        });
+
+        // App sends a request and immediately half-closes its write side (sends FIN).
+        let req = b"GET /stream HTTP/1.1\r\n\r\n";
+        app.write_all(req).await.unwrap();
+        app.shutdown().await.unwrap();
+
+        // Remote reads until EOF, then streams 4 chunks spaced 80ms apart (total 240ms > 200ms),
+        // verifying that per-read idle timeout allows active streaming after half-close.
+        let remote_task = tokio::spawn(async move {
+            let mut got = Vec::new();
+            remote.read_to_end(&mut got).await.unwrap();
+            assert_eq!(got, req);
+
+            for chunk in [b"chunk-1|", b"chunk-2|", b"chunk-3|", b"chunk-4|"] {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                remote.write_all(chunk).await.unwrap();
+            }
+            remote.shutdown().await.unwrap();
+        });
+
+        let mut resp = Vec::new();
+        app.read_to_end(&mut resp).await.unwrap();
+        assert_eq!(resp, b"chunk-1|chunk-2|chunk-3|chunk-4|");
+
+        remote_task.await.unwrap();
+        let (c_to_u, u_to_c) = relay_task.await.unwrap().unwrap();
+        assert_eq!(c_to_u, req.len() as u64);
+        assert_eq!(u_to_c, resp.len() as u64);
+    }
+
+    #[tokio::test]
+    async fn relay_bidirectional_times_out_when_half_closed_peer_stalls() {
+        let (mut app, mut proxy_client) = connected_tcp_pair().await;
+        let (mut proxy_upstream, mut remote) = connected_tcp_pair().await;
+
+        let relay_task = tokio::spawn(async move {
+            relay_bidirectional(
+                &mut proxy_client,
+                &mut proxy_upstream,
+                Duration::from_millis(120),
+            )
+            .await
+        });
+
+        // App sends payload and half-closes; remote reads EOF but never sends data or FIN.
+        app.write_all(b"ping").await.unwrap();
+        app.shutdown().await.unwrap();
+
+        let mut got = Vec::new();
+        remote.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, b"ping");
+
+        // Keep `remote` alive while relay should time out promptly instead of leaking forever.
+        let res = tokio::time::timeout(Duration::from_secs(2), relay_task)
+            .await
+            .expect("relay did not exit within deadline after peer stalled on half-close")
+            .unwrap();
+        let err = res.expect_err("expected TimedOut when stalled peer never sends FIN");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+
+        drop(remote);
+        drop(app);
     }
 }

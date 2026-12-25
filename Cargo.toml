@@ -11,7 +11,8 @@ anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 ctrlc = "3.4"
 dashmap = "6"
-tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "macros"] }
+socket2 = { version = "0.6", features = ["all"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "macros", "sync"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
@@ -24,6 +25,7 @@ windows = { version = "0.62", features = [
     "Win32_System_Diagnostics_Etw",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Threading",
+    # Required by windows-rs to enable Etw::OpenTraceW and EVENT_TRACE_LOGFILEW
     "Win32_System_Time",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
