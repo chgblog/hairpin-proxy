@@ -797,8 +797,7 @@ pub fn run_packet_loop(
 fn is_proxy_listener_port(port: u16, base_port: u16, shards: u16) -> bool {
     let start = u32::from(base_port);
     let end = start + u32::from(shards);
-    let p = u32::from(port);
-    p >= start && p < end
+    (start..end).contains(&u32::from(port))
 }
 
 fn process_outbound_packet(
