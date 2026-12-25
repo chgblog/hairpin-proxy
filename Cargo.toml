@@ -25,6 +25,8 @@ windows = { version = "0.62", features = [
     "Win32_System_Diagnostics_Etw",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Threading",
+    # Required by windows-rs to enable Etw::OpenTraceW and EVENT_TRACE_LOGFILEW
+    "Win32_System_Time",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
     "Win32_Networking_WinSock",
