@@ -11,6 +11,36 @@ pub enum Proto {
     Udp,
 }
 
+/// Windows `MIB_TCP_STATE` numeric values for inactive / non-routable TCP rows skipped during L2 snapshots.
+#[cfg(any(windows, test))]
+const TCP_STATE_CLOSED: u32 = 1;
+#[cfg(any(windows, test))]
+const TCP_STATE_LISTEN: u32 = 2;
+#[cfg(any(windows, test))]
+const TCP_STATE_TIME_WAIT: u32 = 11;
+#[cfg(any(windows, test))]
+const TCP_STATE_DELETE_TCB: u32 = 12;
+
+/// Returns `true` if a Windows IP Helper TCP table row represents an active connection owned by a
+/// real process and should be indexed into [`TcpTableSnapshot`].
+///
+/// Filters out:
+/// - `dwOwningPid == 0` (System Idle / orphaned kernel TCBs, common for `TIME_WAIT` rows)
+/// - `CLOSED`, `LISTEN`, `TIME_WAIT`, and `DELETE_TCB` states
+///
+/// Without this filter, short-connection bursts (2000+ conn/s) flood `TcpTableSnapshot` with tens
+/// of thousands of `TIME_WAIT` rows and can poison `by_local` with `pid = 0`, causing fresh flows
+/// reusing the local port to be immediately bypassed without retrying.
+#[cfg(any(windows, test))]
+#[inline]
+pub(crate) fn should_include_tcp_row(state: u32, owning_pid: u32) -> bool {
+    owning_pid != 0
+        && !matches!(
+            state,
+            TCP_STATE_CLOSED | TCP_STATE_LISTEN | TCP_STATE_TIME_WAIT | TCP_STATE_DELETE_TCB
+        )
+}
+
 /// Socket owner identity from IP Helper (`dwOwningPid` + optional `liCreateTimestamp`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SocketOwner {
@@ -114,6 +144,9 @@ impl TcpTableSnapshot {
         pid: u32,
         create_time: u64,
     ) {
+        if pid == 0 {
+            return;
+        }
         let owner = SocketOwner { pid, create_time };
         self.exact
             .insert((local_ip, local_port, remote_ip, remote_port), owner);
@@ -173,6 +206,9 @@ impl UdpTableSnapshot {
         pid: u32,
         create_time: u64,
     ) {
+        if pid == 0 {
+            return;
+        }
         let owner = SocketOwner { pid, create_time };
         if local_ip.is_unspecified() {
             self.by_port_any.entry(local_port).or_insert(owner);
@@ -982,6 +1018,18 @@ pub fn query_upstream_listener_pids(upstream: SocketAddrV4, local_ipv4s: &[Ipv4A
 }
 
 #[cfg(windows)]
+const _: () = {
+    use windows::Win32::NetworkManagement::IpHelper::{
+        MIB_TCP_STATE_CLOSED, MIB_TCP_STATE_DELETE_TCB, MIB_TCP_STATE_LISTEN,
+        MIB_TCP_STATE_TIME_WAIT,
+    };
+    assert!(TCP_STATE_CLOSED == MIB_TCP_STATE_CLOSED.0 as u32);
+    assert!(TCP_STATE_LISTEN == MIB_TCP_STATE_LISTEN.0 as u32);
+    assert!(TCP_STATE_TIME_WAIT == MIB_TCP_STATE_TIME_WAIT.0 as u32);
+    assert!(TCP_STATE_DELETE_TCB == MIB_TCP_STATE_DELETE_TCB.0 as u32);
+};
+
+#[cfg(windows)]
 pub struct WindowsProcessTableProvider {
     /// Reusable 8-byte-aligned buffer for `GetExtendedTcpTable` (`MIB_TCPTABLE_OWNER_MODULE`).
     tcp_buf: Vec<u64>,
@@ -1007,7 +1055,7 @@ impl WindowsProcessTableProvider {
         use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
         use windows::Win32::NetworkManagement::IpHelper::{
             GetExtendedTcpTable, MIB_TCPROW_OWNER_MODULE, MIB_TCPTABLE_OWNER_MODULE,
-            MIB_TCP_STATE_LISTEN, TCP_TABLE_OWNER_MODULE_ALL,
+            TCP_TABLE_OWNER_MODULE_CONNECTIONS,
         };
         use windows::Win32::Networking::WinSock::AF_INET;
 
@@ -1021,7 +1069,7 @@ impl WindowsProcessTableProvider {
                     &mut cap,
                     false,
                     AF_INET.0 as u32,
-                    TCP_TABLE_OWNER_MODULE_ALL,
+                    TCP_TABLE_OWNER_MODULE_CONNECTIONS,
                     0,
                 )
             };
@@ -1058,7 +1106,7 @@ impl WindowsProcessTableProvider {
             };
 
             for row in rows {
-                if row.dwState == MIB_TCP_STATE_LISTEN.0 as u32 {
+                if !should_include_tcp_row(row.dwState, row.dwOwningPid) {
                     continue;
                 }
                 let lip = Ipv4Addr::from(row.dwLocalAddr.to_ne_bytes());
@@ -1082,7 +1130,7 @@ impl WindowsProcessTableProvider {
         use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
         use windows::Win32::NetworkManagement::IpHelper::{
             GetExtendedTcpTable, MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID,
-            MIB_TCP_STATE_LISTEN, TCP_TABLE_OWNER_PID_ALL,
+            TCP_TABLE_OWNER_PID_CONNECTIONS,
         };
         use windows::Win32::Networking::WinSock::AF_INET;
 
@@ -1096,7 +1144,7 @@ impl WindowsProcessTableProvider {
                     &mut cap,
                     false,
                     AF_INET.0 as u32,
-                    TCP_TABLE_OWNER_PID_ALL,
+                    TCP_TABLE_OWNER_PID_CONNECTIONS,
                     0,
                 )
             };
@@ -1131,7 +1179,7 @@ impl WindowsProcessTableProvider {
             };
 
             for row in rows {
-                if row.dwState == MIB_TCP_STATE_LISTEN.0 as u32 {
+                if !should_include_tcp_row(row.dwState, row.dwOwningPid) {
                     continue;
                 }
                 let lip = Ipv4Addr::from(row.dwLocalAddr.to_ne_bytes());
@@ -1199,6 +1247,9 @@ impl WindowsProcessTableProvider {
             };
 
             for row in rows {
+                if row.dwOwningPid == 0 {
+                    continue;
+                }
                 let lip = Ipv4Addr::from(row.dwLocalAddr.to_ne_bytes());
                 let lport = u16::from_be(row.dwLocalPort as u16);
                 let create_time = if row.liCreateTimestamp > 0 {
@@ -1266,6 +1317,9 @@ impl WindowsProcessTableProvider {
             };
 
             for row in rows {
+                if row.dwOwningPid == 0 {
+                    continue;
+                }
                 let lip = Ipv4Addr::from(row.dwLocalAddr.to_ne_bytes());
                 let lport = u16::from_be(row.dwLocalPort as u16);
                 out.insert_row(lip, lport, row.dwOwningPid);
@@ -1669,6 +1723,57 @@ mod tests {
         assert!(!cache.get_active(5000).unwrap().decision.unwrap().should_proxy);
         assert!(!cache.get_active(5001).unwrap().decision.unwrap().should_proxy);
         assert!(cache.get_active(6000).unwrap().decision.unwrap().should_proxy);
+    }
+
+    #[test]
+    fn should_include_tcp_row_filters_time_wait_inactive_states_and_zero_pid() {
+        // Inactive / non-routable states are rejected even with a non-zero PID.
+        assert!(!should_include_tcp_row(TCP_STATE_CLOSED, 1234));
+        assert!(!should_include_tcp_row(TCP_STATE_LISTEN, 1234));
+        assert!(!should_include_tcp_row(TCP_STATE_TIME_WAIT, 1234));
+        assert!(!should_include_tcp_row(TCP_STATE_DELETE_TCB, 1234));
+
+        // Zero-PID rows are rejected regardless of state (e.g. TIME_WAIT / orphaned TCBs).
+        for state in 1..=12 {
+            assert!(!should_include_tcp_row(state, 0));
+        }
+
+        // Active / transitioning states (SYN_SENT=3 ..= LAST_ACK=10) with real PID are included.
+        for state in 3..=10 {
+            assert!(should_include_tcp_row(state, 4200));
+        }
+    }
+
+    #[test]
+    fn tcp_and_udp_snapshots_ignore_zero_pid_rows_without_polluting_fallback() {
+        let mut tcp = TcpTableSnapshot::default();
+        let lip = Ipv4Addr::new(192, 168, 1, 10);
+        let rip_old = Ipv4Addr::new(93, 184, 216, 34);
+        let rip_new = Ipv4Addr::new(1, 1, 1, 1);
+
+        // Stale pid=0 row (e.g. TIME_WAIT) inserted first must NOT poison exact/by_local/by_port_any.
+        tcp.insert_row_with_time(lip, 50000, rip_old, 443, 0, 100);
+        tcp.insert_row_with_time(Ipv4Addr::UNSPECIFIED, 50000, Ipv4Addr::UNSPECIFIED, 0, 0, 100);
+        assert_eq!(tcp.lookup_owner(lip, 50000, rip_old, 443), None);
+        assert_eq!(tcp.lookup_owner(lip, 50000, rip_new, 443), None);
+
+        // Real process reusing local port 50000 resolves cleanly on both exact and fallback lookups.
+        tcp.insert_row_with_time(lip, 50000, rip_new, 443, 4200, 200);
+        assert_eq!(
+            tcp.lookup_owner(lip, 50000, rip_new, 443),
+            Some(SocketOwner {
+                pid: 4200,
+                create_time: 200
+            })
+        );
+        assert_eq!(tcp.lookup(lip, 50000, rip_old, 80), Some(4200));
+
+        let mut udp = UdpTableSnapshot::default();
+        udp.insert_row_with_time(lip, 5353, 0, 100);
+        udp.insert_row_with_time(Ipv4Addr::UNSPECIFIED, 5353, 0, 100);
+        assert_eq!(udp.lookup_owner(lip, 5353), None);
+        udp.insert_row_with_time(lip, 5353, 4300, 300);
+        assert_eq!(udp.lookup(lip, 5353), Some(4300));
     }
 
     #[test]
