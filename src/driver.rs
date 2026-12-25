@@ -1015,6 +1015,7 @@ fn should_bypass_ip(ip: Ipv4Addr) -> bool {
 mod tests {
     use super::*;
     use crate::packet::ETH_HDR_LEN;
+    use std::cell::Cell;
 
     fn build_syn_frame(
         src_ip: Ipv4Addr,
@@ -1291,17 +1292,17 @@ mod tests {
         assert_eq!(processed, 2);
 
         // Topology change signal yields early without waiting for batch budget -> Yielded.
-        let mut topo_batches = 0usize;
+        let topo_batches = Cell::new(0usize);
         let yielded = drain_nic_batches(
             &running,
             MAX_INNER_BATCHES,
             || {
-                topo_batches += 1;
+                topo_batches.set(topo_batches.get() + 1);
                 BATCH_SIZE
             },
-            || topo_batches >= 2,
+            || topo_batches.get() >= 2,
         );
         assert_eq!(yielded, InnerLoopExit::Yielded);
-        assert_eq!(topo_batches, 2);
+        assert_eq!(topo_batches.get(), 2);
     }
 }
